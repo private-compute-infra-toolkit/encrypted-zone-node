@@ -12,12 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use anyhow::{Context, Ok, Result};
+use anyhow::{ensure, Context, Result};
 use common_proto::enforcer::v2::IsolateType;
 use isolate_info::{BinaryServicesIndex, IsolateServiceIndex, IsolateServiceInfo};
 use manifest_proto::enforcer::v1::ez_backend_dependency::RouteType;
+use std::borrow::Cow;
 use std::collections::{hash_map::Entry, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::RwLock;
 
 /// Mapper which maps [IsolateServiceInfo] to [IsolateServiceIndex]. Clients are
@@ -27,6 +28,8 @@ use tokio::sync::RwLock;
 pub struct IsolateServiceMapper {
     isolate_service_info_index: Arc<RwLock<HashMap<IsolateServiceInfo, IsolateServiceIndex>>>,
     binary_services_index_info: Arc<RwLock<HashMap<BinaryServicesIndex, Vec<IsolateServiceInfo>>>>,
+    // Manifest v2 only.
+    node_operator_domain: Arc<OnceLock<String>>,
 }
 
 impl IsolateServiceMapper {
@@ -71,6 +74,7 @@ impl IsolateServiceMapper {
         Ok(new_binary_services_index)
     }
 
+    /// Manifest v1 only.
     fn find_fallback_match(
         index: &HashMap<IsolateServiceInfo, IsolateServiceIndex>,
         isolate_service_info: &IsolateServiceInfo,
@@ -105,15 +109,32 @@ impl IsolateServiceMapper {
     }
 
     /// Retrieves the [IsolateServiceIndex] for a given [IsolateServiceInfo].
+    ///
+    /// In Manifest v2, the address must match a registered service. For Isolate addresses, the
+    /// node's operator domain is used if `operator_domain` is empty.
     pub async fn get_service_index(
         &self,
         isolate_service_info: &IsolateServiceInfo,
     ) -> Option<IsolateServiceIndex> {
         let guard = self.isolate_service_info_index.read().await;
-        if let Some(index) = guard.get(isolate_service_info) {
-            return Some(*index);
+        let Some(node_operator_domain) = self.node_operator_domain() else {
+            // Manifest v1 case.
+            if let Some(index) = guard.get(isolate_service_info) {
+                return Some(*index);
+            }
+            return Self::find_fallback_match(&guard, isolate_service_info);
+        };
+        // EZ to external case.
+        if isolate_service_info.isolate_name.is_empty()
+            && isolate_service_info.publisher_id.is_empty()
+        {
+            return guard.get(isolate_service_info).copied();
         }
-        Self::find_fallback_match(&guard, isolate_service_info)
+        guard
+            .get(
+                with_effective_operator_domain(isolate_service_info, node_operator_domain).as_ref(),
+            )
+            .copied()
     }
 
     /// Retrieves the [BinaryServicesIndex] for a given [IsolateServiceInfo].
@@ -153,6 +174,15 @@ impl IsolateServiceMapper {
         // Acquire a write lock to safely modify the index.
         let mut isolate_service_info_index = self.isolate_service_info_index.write().await;
 
+        if let Some(node_operator_domain) = self.node_operator_domain() {
+            return Self::add_backend_dependency_service_v2(
+                &mut isolate_service_info_index,
+                node_operator_domain,
+                isolate_service_info,
+                route_type,
+            );
+        }
+
         if let Some(index) = isolate_service_info_index.get(isolate_service_info) {
             return Ok(*index);
         }
@@ -172,5 +202,87 @@ impl IsolateServiceMapper {
         .context(format!("Failed to create Isolate Service Index for {}", isolate_service_info))?;
         isolate_service_info_index.insert(isolate_service_info.clone(), new_index);
         Ok(new_index)
+    }
+
+    /// Manifest v2 only.
+    fn add_backend_dependency_service_v2(
+        isolate_service_info_index: &mut HashMap<IsolateServiceInfo, IsolateServiceIndex>,
+        node_operator_domain: &str,
+        isolate_service_info: &IsolateServiceInfo,
+        route_type: RouteType,
+    ) -> Result<IsolateServiceIndex> {
+        ensure!(
+            route_type != RouteType::Unspecified,
+            "route_type must be specified in dependency {isolate_service_info}"
+        );
+        let is_external = route_type == RouteType::External;
+        let isolate_service_info = if is_external {
+            ensure!(
+                !isolate_service_info.operator_domain.is_empty(),
+                "operator_domain cannot be empty in ROUTE_TYPE_EXTERNAL dependency \
+                 {isolate_service_info}"
+            );
+            ensure!(
+                isolate_service_info.isolate_name.is_empty()
+                    && isolate_service_info.publisher_id.is_empty(),
+                "isolate_name and publisher_id must be empty in ROUTE_TYPE_EXTERNAL dependency \
+                 {isolate_service_info}"
+            );
+            Cow::Borrowed(isolate_service_info)
+        } else {
+            ensure!(
+                !isolate_service_info.isolate_name.is_empty()
+                    && !isolate_service_info.publisher_id.is_empty(),
+                "isolate_name and publisher_id cannot be empty in dependency \
+                 {isolate_service_info} unless route_type is ROUTE_TYPE_EXTERNAL"
+            );
+            with_effective_operator_domain(isolate_service_info, node_operator_domain)
+        };
+
+        // IsolateServiceIndex::new generates random IDs, so reuse the existing index if this
+        // service is already in the map instead of overwriting its entry.
+        if let Some(&index) = isolate_service_info_index.get(isolate_service_info.as_ref()) {
+            return Ok(index);
+        }
+        let new_index =
+            IsolateServiceIndex::new(None, &isolate_service_info.operator_domain, is_external)?;
+        isolate_service_info_index.insert(isolate_service_info.into_owned(), new_index);
+        Ok(new_index)
+    }
+
+    /// Manifest v2 only. Enables v2 routing under `operator_domain`. Must be called before any
+    /// service is registered.
+    pub fn set_node_operator_domain(&self, operator_domain: String) -> Result<()> {
+        self.node_operator_domain
+            .set(operator_domain)
+            .map_err(|_| anyhow::anyhow!("Node operator domain is already set"))
+    }
+
+    /// Returns the node's operator domain in Manifest v2, or `None` in Manifest v1.
+    pub fn node_operator_domain(&self) -> Option<&str> {
+        self.node_operator_domain.get().map(String::as_str)
+    }
+
+    /// Returns the node's operator domain if `operator_domain` is empty in Manifest v2, and
+    /// `operator_domain` otherwise.
+    pub fn effective_operator_domain<'a>(&'a self, operator_domain: &'a str) -> &'a str {
+        match self.node_operator_domain() {
+            Some(node_operator_domain) if operator_domain.is_empty() => node_operator_domain,
+            _ => operator_domain,
+        }
+    }
+}
+
+fn with_effective_operator_domain<'a>(
+    isolate_service_info: &'a IsolateServiceInfo,
+    node_operator_domain: &str,
+) -> Cow<'a, IsolateServiceInfo> {
+    if isolate_service_info.operator_domain.is_empty() {
+        Cow::Owned(IsolateServiceInfo {
+            operator_domain: node_operator_domain.to_string(),
+            ..isolate_service_info.clone()
+        })
+    } else {
+        Cow::Borrowed(isolate_service_info)
     }
 }

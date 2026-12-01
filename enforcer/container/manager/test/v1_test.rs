@@ -1008,6 +1008,11 @@ async fn test_backend_dependencies_env_var() {
         "EZ_OPERATOR_ROLE env var not found or incorrect. Actual env: {:?}",
         tracked_container.env
     );
+    assert!(
+        !tracked_container.env.iter().any(|e| e.starts_with("EZ_USE_MANIFEST_V2=")),
+        "v1 container should not set EZ_USE_MANIFEST_V2. Actual env: {:?}",
+        tracked_container.env
+    );
 
     drop(tracked_container);
     drop(tracker);
@@ -1322,6 +1327,13 @@ async fn test_v1_get_setup_isolate_client() {
         .expect("get_setup_isolate_client should succeed")
         .expect("SetupIsolateClient should be present for setup_isolate under EZ_Trusted");
     assert_eq!(client.binary_services_index(), Some(expected_binary_index));
+    let _ = client.fetch_mtls_certificate(Default::default()).await;
+    let request = harness.isolate_junction.invoked_isolate_requests.lock().unwrap().pop();
+    let metadata = request
+        .and_then(|request| request.control_plane_metadata)
+        .expect("Setup Isolate client should send a request");
+    assert_eq!(metadata.destination_service_name, SETUP_SERVICE);
+    assert_eq!(metadata.destination_operator_domain, SETUP_ISOLATE_DOMAIN);
 
     harness.stop().await;
     ensure_isolate_stopped(fake_container_id).await.expect("Container should stop");

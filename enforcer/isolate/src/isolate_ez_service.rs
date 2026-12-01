@@ -985,6 +985,14 @@ impl RestrictionsEnforcer {
             }
         };
 
+        // Populate destination_operator_domain on the request in case it is forwarded to another
+        // EZ node.
+        if metadata.destination_operator_domain.is_empty() {
+            if let Some(node_operator_domain) = self.isolate_service_mapper.node_operator_domain() {
+                metadata.destination_operator_domain = node_operator_domain.to_string();
+            }
+        }
+
         // `destination_ez_instance_id` pins the request to one concrete peer (e.g. an
         // `ip:port` or DNS address that are not known when the manifest is authored.
         // It selects *where* the request is delivered, but it must never

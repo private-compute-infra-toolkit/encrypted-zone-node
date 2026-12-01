@@ -19,7 +19,7 @@ mod isolate_ez_service_test_common;
 use anyhow::Result;
 use data_scope::request::AddBackendDependenciesRequest;
 use data_scope_proto::enforcer::v1::DataScopeType;
-use enforcer_proto::enforcer::v1::InvokeEzRequest;
+use enforcer_proto::enforcer::v1::{ControlPlaneMetadata, InvokeEzRequest};
 use isolate_ez_service_test_common::{
     add_backend_dependencies, add_to_data_scope_requester, create_test_request,
     create_test_request_with_scope, get_sample_invoke_ez_response, TestHarness, TestHarnessConfig,
@@ -43,6 +43,12 @@ const TEST_UNKNOWN_DOMAIN: &str = "unknown.domain";
 const TEST_UNKNOWN_SERVICE_NAME: &str = "UnknownService";
 const RATIFIED_INTERCEPTOR_DOMAIN: &str = "ratified.interceptor.domain";
 const RATIFIED_INTERCEPTOR_SERVICE: &str = "RatifiedInterceptorService";
+const NODE_OPERATOR_DOMAIN: &str = "node.example";
+const REMOTE_SERVICE: &str = "RemoteService";
+const EXTERNAL_LABEL: &str = "EXTERNAL_LABEL";
+const V2_WORKER: &str = "worker";
+const V2_BACKEND: &str = "backend";
+const V2_PUBLISHER: &str = "publisher";
 
 /// Test case for Isolate to find an internal service using Junction Component.
 #[tokio::test]
@@ -611,6 +617,216 @@ async fn unary_allows_ez_instance_id_for_self_hosted_peer_service() {
 
     assert_eq!(remote_calls.load(Ordering::SeqCst), 1, "Remote handler should have been called");
     assert_eq!(junction_calls.load(Ordering::SeqCst), 0, "Junction should NOT have been called");
+}
+
+#[tokio::test]
+async fn v2_routes_calls_by_full_address() {
+    let mut harness = TestHarness::new_v2().await.expect("Harness should start");
+
+    // worker and backend both serve TEST_SERVICE_NAME.
+    for isolate_name in [V2_BACKEND, V2_WORKER] {
+        let request =
+            create_test_request_with_qualifiers("", TEST_SERVICE_NAME, isolate_name, V2_PUBLISHER);
+        let _ = harness.client.invoke_ez(request).await.expect("Local invoke should succeed");
+        let delivered = harness.mock_junction.invoked_isolate_requests.lock().unwrap().pop();
+        assert_eq!(
+            destination(delivered.unwrap().control_plane_metadata),
+            [NODE_OPERATOR_DOMAIN, isolate_name, V2_PUBLISHER]
+        );
+    }
+
+    let (request_tx, request_rx) = mpsc::channel(CHANNEL_SIZE);
+    request_tx
+        .send(create_test_request_with_qualifiers("", TEST_SERVICE_NAME, V2_BACKEND, V2_PUBLISHER))
+        .await
+        .expect("Should be able to send request");
+    let mut responses = harness
+        .client
+        .stream_invoke_ez(ReceiverStream::new(request_rx))
+        .await
+        .expect("Stream invoke should succeed")
+        .into_inner();
+    timeout(Duration::from_secs(5), responses.message())
+        .await
+        .expect("Stream should respond in time")
+        .expect("Stream response should succeed");
+    let delivered = harness.mock_junction.invoked_isolate_requests.lock().unwrap().pop();
+    assert_eq!(
+        destination(delivered.unwrap().control_plane_metadata),
+        [NODE_OPERATOR_DOMAIN, V2_BACKEND, V2_PUBLISHER]
+    );
+    let junction_calls = harness.mock_junction.call_count.load(Ordering::SeqCst);
+
+    // A call from worker to its own service goes to another EZ node only when
+    // destination_ez_instance_id is set.
+    let mut pinned =
+        create_test_request_with_qualifiers("", TEST_SERVICE_NAME, V2_WORKER, V2_PUBLISHER);
+    pinned.control_plane_metadata.as_mut().unwrap().destination_ez_instance_id =
+        "peer_replica_1".to_string();
+    let _ = harness.client.invoke_ez(pinned).await.expect("Peer invoke should succeed");
+    let forwarded = harness.mock_ez_to_ez.last_request.lock().unwrap().take();
+    assert_eq!(
+        destination(forwarded.unwrap().control_plane_metadata),
+        [NODE_OPERATOR_DOMAIN, V2_WORKER, V2_PUBLISHER]
+    );
+
+    let request =
+        create_test_request_with_qualifiers("", REMOTE_SERVICE, "remote_worker", V2_PUBLISHER);
+    let _ = harness.client.invoke_ez(request).await.expect("Remote invoke should succeed");
+    let forwarded = harness.mock_ez_to_ez.last_request.lock().unwrap().take();
+    assert_eq!(
+        destination(forwarded.unwrap().control_plane_metadata),
+        [NODE_OPERATOR_DOMAIN, "remote_worker", V2_PUBLISHER]
+    );
+
+    let _ = harness
+        .client
+        .invoke_ez(create_test_request(EXTERNAL_LABEL, TEST_SERVICE_NAME))
+        .await
+        .expect("External invoke should succeed");
+    let forwarded = harness.mock_proxy.last_request.lock().unwrap().take();
+    assert_eq!(destination(forwarded.unwrap().control_plane_metadata), [EXTERNAL_LABEL, "", ""]);
+    assert_eq!(harness.mock_junction.call_count.load(Ordering::SeqCst), junction_calls);
+}
+
+#[tokio::test]
+async fn v2_rejects_calls_without_declared_full_address() {
+    let mut harness = TestHarness::new_v2().await.expect("Harness should start");
+    // Registered on the node, but not in the caller's dependencies.
+    harness
+        .mapper
+        .new_binary_index(
+            vec![IsolateServiceInfo {
+                operator_domain: NODE_OPERATOR_DOMAIN.to_string(),
+                service_name: TEST_SOME_SERVICE_NAME.to_string(),
+                isolate_name: "undeclared".to_string(),
+                publisher_id: V2_PUBLISHER.to_string(),
+            }],
+            false,
+            V2_PUBLISHER.to_string(),
+            "undeclared".to_string(),
+        )
+        .await
+        .expect("Isolate should be registered");
+
+    for (request, expected_message) in [
+        (create_test_request("", REMOTE_SERVICE), "Failed to find destination isolate service"),
+        (
+            create_test_request(NODE_OPERATOR_DOMAIN, TEST_SERVICE_NAME),
+            "Failed to find destination isolate service",
+        ),
+        (
+            create_test_request_with_qualifiers("", TEST_SERVICE_NAME, V2_BACKEND, ""),
+            "Failed to find destination isolate service",
+        ),
+        (
+            create_test_request_with_qualifiers(
+                "EZ_Trusted",
+                TEST_SERVICE_NAME,
+                V2_BACKEND,
+                V2_PUBLISHER,
+            ),
+            "Failed to find destination isolate service",
+        ),
+        // External request with non-empty isolate_name and publisher_id (e.g. uncleaned forward).
+        (
+            create_test_request_with_qualifiers(
+                EXTERNAL_LABEL,
+                TEST_SERVICE_NAME,
+                V2_WORKER,
+                V2_PUBLISHER,
+            ),
+            "Failed to find destination isolate service",
+        ),
+        (
+            create_test_request_with_qualifiers(
+                "",
+                TEST_SOME_SERVICE_NAME,
+                "undeclared",
+                V2_PUBLISHER,
+            ),
+            "not defined in the EzManifest",
+        ),
+    ] {
+        let status = harness.client.invoke_ez(request).await.expect_err("Call should be rejected");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(status.message().contains(expected_message), "{}", status.message());
+    }
+    assert_eq!(harness.mock_junction.call_count.load(Ordering::SeqCst), 0);
+    assert_eq!(harness.mock_ez_to_ez.call_count.load(Ordering::SeqCst), 0);
+    assert_eq!(harness.mock_proxy.call_count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn v2_intercepts_external_call_of_opaque_isolate_only() {
+    for is_ratified in [false, true] {
+        let mut harness = TestHarness::new_v2_with_config(TestHarnessConfig {
+            is_ratified,
+            ..Default::default()
+        })
+        .await
+        .expect("Harness should start");
+        let interceptor_info = IsolateServiceInfo {
+            operator_domain: NODE_OPERATOR_DOMAIN.to_string(),
+            service_name: RATIFIED_INTERCEPTOR_SERVICE.to_string(),
+            isolate_name: "approver".to_string(),
+            publisher_id: V2_PUBLISHER.to_string(),
+        };
+        harness
+            .mapper
+            .new_binary_index(
+                vec![interceptor_info.clone()],
+                true,
+                interceptor_info.publisher_id.clone(),
+                interceptor_info.isolate_name.clone(),
+            )
+            .await
+            .expect("Interceptor should be registered");
+        add_backend_dependencies(
+            harness.isolate_id,
+            harness.mapper.clone(),
+            harness.manifest_validator.clone(),
+            &interceptor_info,
+            false,
+            RouteType::Internal,
+        )
+        .await
+        .expect("Dependency on the interceptor should be added");
+        harness
+            .interceptor
+            .add_interceptor(manifest_proto::enforcer::v1::InterceptingServices {
+                intercepting_operator_domain: EXTERNAL_LABEL.to_string(),
+                intercepting_service_name: TEST_SERVICE_NAME.to_string(),
+                interceptor_service_name: interceptor_info.service_name.clone(),
+                interceptor_isolate_name: interceptor_info.isolate_name.clone(),
+                interceptor_publisher_id: interceptor_info.publisher_id.clone(),
+                interceptor_method_for_unary: "interceptor_unary".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("Interceptor rule should be added");
+
+        let _ = harness
+            .client
+            .invoke_ez(create_test_request(EXTERNAL_LABEL, TEST_SERVICE_NAME))
+            .await
+            .expect("Invoke should succeed");
+
+        // A Ratified Isolate, such as the interceptor forwarding the call, is not intercepted.
+        let (junction_calls, proxy_calls) = if is_ratified { (0, 1) } else { (1, 0) };
+        assert_eq!(harness.mock_junction.call_count.load(Ordering::SeqCst), junction_calls);
+        assert_eq!(harness.mock_proxy.call_count.load(Ordering::SeqCst), proxy_calls);
+        if !is_ratified {
+            let delivered = harness.mock_junction.invoked_isolate_requests.lock().unwrap().pop();
+            let metadata = delivered.unwrap().control_plane_metadata.unwrap();
+            assert_eq!(metadata.destination_service_name, RATIFIED_INTERCEPTOR_SERVICE);
+            assert_eq!(metadata.destination_method_name, "interceptor_unary");
+            assert_eq!(
+                destination(Some(metadata)),
+                [NODE_OPERATOR_DOMAIN, "approver", V2_PUBLISHER]
+            );
+        }
+    }
 }
 
 // `destination_ez_instance_id` selects *where* a request is delivered, never
@@ -2203,6 +2419,65 @@ impl TestHarness {
         })
         .await
     }
+
+    async fn new_v2() -> Result<Self> {
+        Self::new_v2_with_config(TestHarnessConfig::default()).await
+    }
+
+    /// Manifest v2 harness. The Isolate serves `TEST_SERVICE_NAME` as `V2_WORKER` and depends on
+    /// that service, on the same service of `V2_BACKEND`, on `REMOTE_SERVICE` on another EZ node,
+    /// and on `EXTERNAL_LABEL`.
+    async fn new_v2_with_config(config: TestHarnessConfig) -> Result<Self> {
+        let local_service = |isolate_name: &str| IsolateServiceInfo {
+            operator_domain: NODE_OPERATOR_DOMAIN.to_string(),
+            service_name: TEST_SERVICE_NAME.to_string(),
+            isolate_name: isolate_name.to_string(),
+            publisher_id: V2_PUBLISHER.to_string(),
+        };
+        let harness = Self::with_config(TestHarnessConfig {
+            self_hosted_services: vec![local_service(V2_WORKER)],
+            ..config
+        })
+        .await?;
+        harness.mapper.set_node_operator_domain(NODE_OPERATOR_DOMAIN.to_string())?;
+        for (dependency, is_internal, route_type) in [
+            (local_service(V2_BACKEND), true, RouteType::Internal),
+            // The Isolate calls its replicas on other EZ nodes.
+            (local_service(V2_WORKER), false, RouteType::Remote),
+            (
+                IsolateServiceInfo {
+                    service_name: REMOTE_SERVICE.to_string(),
+                    isolate_name: "remote_worker".to_string(),
+                    publisher_id: V2_PUBLISHER.to_string(),
+                    ..Default::default()
+                },
+                false,
+                RouteType::Remote,
+            ),
+            (
+                IsolateServiceInfo {
+                    operator_domain: EXTERNAL_LABEL.to_string(),
+                    service_name: TEST_SERVICE_NAME.to_string(),
+                    ..Default::default()
+                },
+                false,
+                RouteType::External,
+            ),
+        ] {
+            add_backend_dependencies(
+                harness.isolate_id,
+                harness.mapper.clone(),
+                harness.manifest_validator.clone(),
+                &dependency,
+                is_internal,
+                route_type,
+            )
+            .await?;
+        }
+        add_to_data_scope_requester(harness.data_scope_requester.clone(), harness.isolate_id)
+            .await?;
+        Ok(harness)
+    }
 }
 
 /// Creates test request for Isolates with specific `isolate_name` and `publisher_id`.
@@ -2218,4 +2493,14 @@ fn create_test_request_with_qualifiers(
         meta.destination_publisher_id = publisher_id.to_string();
     }
     req
+}
+
+/// Returns the destination operator domain, Isolate name, and publisher ID.
+fn destination(metadata: Option<ControlPlaneMetadata>) -> [String; 3] {
+    let metadata = metadata.unwrap();
+    [
+        metadata.destination_operator_domain,
+        metadata.destination_isolate_name,
+        metadata.destination_publisher_id,
+    ]
 }

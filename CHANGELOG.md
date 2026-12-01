@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file. See [commit-and-tag-version](https://github.com/absolute-version/commit-and-tag-version) for commit guidelines.
 
+## 0.37.0 (2026-12-01)
+
+
+### EZ Policy Enforcer
+
+* **enforcer:** export EZ_USE_MANIFEST_V2=true in Manifest v2
+* **enforcer:** Route Manifest v2 calls by node operator domain
+
 ## 0.36.0 (2026-11-20)
 
 

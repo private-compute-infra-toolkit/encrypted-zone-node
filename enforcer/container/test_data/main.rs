@@ -260,20 +260,22 @@ fn main() -> anyhow::Result<()> {
             }
         }
         Operation::ReadInheritedFd => {
-            let mut stream = UnixStream::connect(UDS_PATH)?;
             let fd = args.inherited_fd.unwrap_or(-1);
             let mut buf = [0u8; 64];
+            // Read before connecting to the UDS: the socket gets the lowest free descriptor
+            // number, which can be `fd`.
             // SAFETY: `buf` is a valid stack buffer of length `buf.len()`, and `libc::read`
             // returns -1 with `errno = EBADF` when `fd` is not an open descriptor.
             let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            let mut stream = UnixStream::connect(UDS_PATH)?;
             if n >= 0 {
                 let mut msg = b"leaked:".to_vec();
                 msg.extend_from_slice(&buf[..n as usize]);
                 stream.write_all(&msg)?;
-            } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF) {
+            } else if errno == libc::EBADF {
                 stream.write_all(b"EBADF")?;
             } else {
-                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
                 stream.write_all(format!("errno:{errno}").as_bytes())?;
             }
         }

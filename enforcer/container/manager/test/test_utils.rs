@@ -95,6 +95,7 @@ pub const JSON_MANIFEST_PATH_SETUP_ISOLATE: &str =
 // publisher_id of the Setup and Ratified Isolates in v2_setup.json and v2_ratified_*.json,
 // used to key their IsolateStartupParameters.
 pub const V2_RATIFIED_PUBLISHER_ID: &str = "pcit-release-bot@google.com";
+pub const NODE_OPERATOR_DOMAIN: &str = "node.example";
 // From v2_setup.json
 pub const SETUP_BINARY: &str = "/usr/local/bin/setup";
 pub const SETUP_ISOLATE_DOMAIN: &str = "EZ_Trusted";
@@ -160,6 +161,7 @@ impl TestHarness {
             otel_endpoint,
             None,
             operator_role,
+            String::new(),
             HashMap::new(),
         )
         .await
@@ -179,6 +181,7 @@ impl TestHarness {
             None,
             None,
             operator_role,
+            NODE_OPERATOR_DOMAIN.to_string(),
             isolate_startup_parameters
                 .into_iter()
                 .map(|parameters| (parameters.identifier.clone().unwrap(), parameters))
@@ -200,6 +203,7 @@ impl TestHarness {
             otel_endpoint,
             otel_traces_endpoint,
             operator_role,
+            String::new(),
             HashMap::new(),
         )
         .await
@@ -226,6 +230,7 @@ impl TestHarness {
         otel_endpoint: Option<String>,
         otel_traces_endpoint: Option<String>,
         operator_role: String,
+        operator_domain: String,
         isolate_startup_parameters: HashMap<IsolateType, IsolateStartupParameters>,
     ) -> Result<Self> {
         // Clear the tracker for test isolation.
@@ -291,6 +296,7 @@ impl TestHarness {
             shm_slot_size: SHM_SLOT_SIZE,
             shm_payload_threshold: SHM_PAYLOAD_THRESHOLD,
             operator_role,
+            operator_domain,
             isolate_startup_parameters,
         };
 

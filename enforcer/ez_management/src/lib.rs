@@ -227,7 +227,7 @@ impl EzManagementClient {
             .map_err(|e| {
                 EzManagementError::LoadIsolatesFailed(
                     LoadIsolatesError::ManifestParsingFailure,
-                    e.to_string(),
+                    format!("{e:#}"),
                 )
             })?;
 

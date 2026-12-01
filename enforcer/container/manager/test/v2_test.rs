@@ -15,10 +15,22 @@
 use std::collections::HashMap;
 
 use container_manager_test_utils::*;
-use container_test_utils::FakeContainer;
+use container_test_utils::{FakeContainer, Status};
+use ez_backend_dependencies_proto::enforcer::v2::ez_backend_dependency::RouteType;
+use ez_backend_dependencies_proto::enforcer::v2::EzBackendDependency;
 use isolate_info::{BinaryServicesIndex, IsolateServiceInfo};
 use manifest_parser::v2::WorkloadManifests;
 use manifest_proto::enforcer::v1::IsolateRuntimeConfigs;
+use tokio::time::{sleep, timeout, Duration};
+
+/// The helloworld manifest, at index 1, is the caller.
+const ROUTING_WORKLOAD_MANIFEST_PATHS: &[&str] = &[
+    "enforcer/manifest_parser/test/testdata/v2_ratified_2.json",
+    "enforcer/manifest_parser/test/testdata/v2_opaque_helloworld.json",
+];
+/// Distinct `binary_filename` for helloworld, since both test manifests use `HELLOWORLD_BINARY`.
+const CALLER_BINARY: &str = "/usr/local/bin/caller";
+const REMOTE_SERVICE: &str = "RemoteService";
 
 #[tokio::test]
 async fn test_container_manager_v2_start_multiple_isolates() {
@@ -61,9 +73,10 @@ async fn test_container_manager_v2_start_multiple_isolates() {
     let setup_index = harness
         .isolate_service_mapper
         .get_service_index(&IsolateServiceInfo {
-            operator_domain: V2_RATIFIED_PUBLISHER_ID.to_string(),
+            operator_domain: NODE_OPERATOR_DOMAIN.to_string(),
             service_name: SETUP_SERVICE.to_string(),
-            ..Default::default()
+            isolate_name: SETUP_ISOLATE_NAME.to_string(),
+            publisher_id: V2_RATIFIED_PUBLISHER_ID.to_string(),
         })
         .await
         .expect("SetupService should be registered");
@@ -72,9 +85,10 @@ async fn test_container_manager_v2_start_multiple_isolates() {
     let pubsub_broker_index = harness
         .isolate_service_mapper
         .get_service_index(&IsolateServiceInfo {
-            operator_domain: V2_RATIFIED_PUBLISHER_ID.to_string(),
+            operator_domain: NODE_OPERATOR_DOMAIN.to_string(),
             service_name: PUBSUB_BROKER_SERVICE.to_string(),
-            ..Default::default()
+            isolate_name: PUBSUB_BROKER_ISOLATE_NAME.to_string(),
+            publisher_id: V2_RATIFIED_PUBLISHER_ID.to_string(),
         })
         .await
         .expect("Ratified PubSubBroker should be registered");
@@ -84,9 +98,10 @@ async fn test_container_manager_v2_start_multiple_isolates() {
     let auth_index = harness
         .isolate_service_mapper
         .get_service_index(&IsolateServiceInfo {
-            operator_domain: V2_RATIFIED_PUBLISHER_ID.to_string(),
+            operator_domain: NODE_OPERATOR_DOMAIN.to_string(),
             service_name: AUTH_SERVICE.to_string(),
-            ..Default::default()
+            isolate_name: RATIFIED_2_ISOLATE_NAME.to_string(),
+            publisher_id: V2_RATIFIED_PUBLISHER_ID.to_string(),
         })
         .await
         .expect("Ratified AuthService should be registered");
@@ -96,9 +111,10 @@ async fn test_container_manager_v2_start_multiple_isolates() {
     let opaque_greeter_index = harness
         .isolate_service_mapper
         .get_service_index(&IsolateServiceInfo {
-            operator_domain: HELLOWORLD_DOMAIN.to_string(),
+            operator_domain: NODE_OPERATOR_DOMAIN.to_string(),
             service_name: GREETER_SERVICE.to_string(),
-            ..Default::default()
+            isolate_name: HELLOWORLD_ISOLATE_NAME.to_string(),
+            publisher_id: HELLOWORLD_DOMAIN.to_string(),
         })
         .await
         .expect("Opaque Greeter should be registered");
@@ -141,6 +157,7 @@ async fn test_container_manager_v2_start_multiple_isolates() {
             assert!(envs.iter().any(|e| e.starts_with("EZ_SHM_NUM_SLOTS=")));
             assert!(envs.iter().any(|e| e.starts_with("EZ_SHM_SLOT_SIZE=")));
             assert!(envs.iter().any(|e| e.starts_with("EZ_SHM_PAYLOAD_THRESHOLD=")));
+            assert!(envs.iter().any(|e| e == "EZ_USE_MANIFEST_V2=true"));
             assert!(envs.iter().any(|e| e == "EZ_OPERATOR_ROLE=test_operator"));
             let isolate_name_env = envs
                 .iter()
@@ -292,9 +309,10 @@ async fn test_v2_load_workload_manifests_without_starting_isolates() {
     let pubsub_broker_index = harness
         .isolate_service_mapper
         .get_service_index(&IsolateServiceInfo {
-            operator_domain: V2_RATIFIED_PUBLISHER_ID.to_string(),
+            operator_domain: NODE_OPERATOR_DOMAIN.to_string(),
             service_name: PUBSUB_BROKER_SERVICE.to_string(),
-            ..Default::default()
+            isolate_name: PUBSUB_BROKER_ISOLATE_NAME.to_string(),
+            publisher_id: V2_RATIFIED_PUBLISHER_ID.to_string(),
         })
         .await
         .expect("Ratified PubSubBroker should be registered");
@@ -302,9 +320,10 @@ async fn test_v2_load_workload_manifests_without_starting_isolates() {
     let auth_index = harness
         .isolate_service_mapper
         .get_service_index(&IsolateServiceInfo {
-            operator_domain: V2_RATIFIED_PUBLISHER_ID.to_string(),
+            operator_domain: NODE_OPERATOR_DOMAIN.to_string(),
             service_name: AUTH_SERVICE.to_string(),
-            ..Default::default()
+            isolate_name: RATIFIED_2_ISOLATE_NAME.to_string(),
+            publisher_id: V2_RATIFIED_PUBLISHER_ID.to_string(),
         })
         .await
         .expect("Ratified AuthService should be registered");
@@ -393,8 +412,15 @@ async fn test_container_manager_v2_get_setup_isolate_client() {
         .container_manager_requester
         .get_setup_isolate_client()
         .await
-        .expect("get_setup_isolate_client should succeed");
-    assert!(client.is_some());
+        .expect("get_setup_isolate_client should succeed")
+        .expect("Setup Isolate client should be available");
+    let _ = client.fetch_mtls_certificate(Default::default()).await;
+    let request = harness.isolate_junction.invoked_isolate_requests.lock().unwrap().pop();
+    let metadata = request
+        .and_then(|request| request.control_plane_metadata)
+        .expect("Setup Isolate client should send a request");
+    assert_eq!(metadata.destination_service_name, SETUP_SERVICE);
+    assert_eq!(metadata.destination_operator_domain, NODE_OPERATOR_DOMAIN);
 
     harness.stop().await;
     ensure_isolate_stopped(fake_container_id).await.expect("Container should stop");
@@ -435,13 +461,24 @@ async fn test_v2_ratified_isolate_accepts_non_ez_trusted_publisher() {
     let auth_service_index = harness
         .isolate_service_mapper
         .get_service_index(&IsolateServiceInfo {
-            operator_domain: V2_RATIFIED_PUBLISHER_ID.to_string(),
+            operator_domain: NODE_OPERATOR_DOMAIN.to_string(),
             service_name: AUTH_SERVICE.to_string(),
-            ..Default::default()
+            isolate_name: RATIFIED_2_ISOLATE_NAME.to_string(),
+            publisher_id: V2_RATIFIED_PUBLISHER_ID.to_string(),
         })
         .await
-        .expect("Ratified AuthService should be registered under its own publisher domain");
+        .expect("Ratified AuthService should be registered under the node's operator domain");
     assert!(service_info_has_valid_binary_index(&auth_service_index));
+    assert!(harness
+        .isolate_service_mapper
+        .get_service_index(&IsolateServiceInfo {
+            operator_domain: V2_RATIFIED_PUBLISHER_ID.to_string(),
+            service_name: AUTH_SERVICE.to_string(),
+            isolate_name: RATIFIED_2_ISOLATE_NAME.to_string(),
+            publisher_id: V2_RATIFIED_PUBLISHER_ID.to_string(),
+        })
+        .await
+        .is_none());
 
     harness.stop().await;
     for (id, _) in setup_containers.into_iter().chain(workload_containers.into_iter()) {
@@ -718,12 +755,13 @@ async fn test_v2_starts_isolate_with_slash_in_publisher_id() {
     let auth_service_index = harness
         .isolate_service_mapper
         .get_service_index(&IsolateServiceInfo {
-            operator_domain: slash_publisher_id.to_string(),
+            operator_domain: NODE_OPERATOR_DOMAIN.to_string(),
             service_name: AUTH_SERVICE.to_string(),
-            ..Default::default()
+            isolate_name: RATIFIED_2_ISOLATE_NAME.to_string(),
+            publisher_id: slash_publisher_id.to_string(),
         })
         .await
-        .expect("Service should be registered under publisher_id containing slash");
+        .expect("Service should be registered for a publisher_id containing a slash");
     assert!(service_info_has_valid_binary_index(&auth_service_index));
 
     harness.stop().await;
@@ -852,7 +890,7 @@ async fn test_v2_load_workload_manifests_clears_earlier_dependencies_on_label_co
     let binary_services_index = harness
         .isolate_service_mapper
         .get_binary_index(&IsolateServiceInfo {
-            operator_domain: V2_RATIFIED_PUBLISHER_ID.to_string(),
+            operator_domain: NODE_OPERATOR_DOMAIN.to_string(),
             service_name: PUBSUB_BROKER_SERVICE.to_string(),
             isolate_name: PUBSUB_BROKER_ISOLATE_NAME.to_string(),
             publisher_id: V2_RATIFIED_PUBLISHER_ID.to_string(),
@@ -886,6 +924,119 @@ async fn test_v2_load_workload_manifests_clears_earlier_dependencies_on_label_co
     ensure_isolate_stopped(fake_container_id).await.expect("Container should stop");
 }
 
+#[tokio::test]
+async fn test_v2_routes_calls_by_declared_dependencies() {
+    let mut harness = TestHarness::new_v2(
+        "enforcer/manifest_parser/test/testdata/v2_setup.json",
+        &IsolateRuntimeConfigs::default(),
+        "test_operator".to_string(),
+        routing_startup_parameters(),
+    )
+    .await
+    .expect("ContainerManager should start with v2 setup manifest");
+    let setup_containers =
+        check_container_started(vec![SETUP_BINARY]).await.expect("Setup container should start");
+    let (setup_container_id, setup_uds_path) = setup_containers[0].clone();
+    let _client =
+        notify_isolate_ready(setup_uds_path).await.expect("Setup isolate should be ready");
+
+    let mut workload_manifests =
+        load_workload_manifests_from_paths(ROUTING_WORKLOAD_MANIFEST_PATHS)
+            .expect("Should parse workload manifests");
+    let caller = &mut workload_manifests.binary_manifests[1];
+    caller.binary_filename = CALLER_BINARY.to_string();
+    caller.ez_backend_dependencies.push(EzBackendDependency {
+        publisher_id: V2_RATIFIED_PUBLISHER_ID.to_string(),
+        isolate_name: RATIFIED_2_ISOLATE_NAME.to_string(),
+        service_name: AUTH_SERVICE.to_string(),
+        method_name: SAY_HELLO_METHOD.to_string(),
+        route_type: RouteType::Internal.into(),
+        ..Default::default()
+    });
+    // Loads although no local Isolate serves it.
+    caller.ez_backend_dependencies.push(EzBackendDependency {
+        publisher_id: V2_RATIFIED_PUBLISHER_ID.to_string(),
+        isolate_name: "remote_backend".to_string(),
+        service_name: REMOTE_SERVICE.to_string(),
+        method_name: SAY_HELLO_METHOD.to_string(),
+        route_type: RouteType::Remote.into(),
+        ..Default::default()
+    });
+    let registered_indices = harness
+        .container_manager_requester
+        .load_workload_manifests(LoadWorkloadManifestsRequest { workload_manifests })
+        .await
+        .expect("Should load workload manifests")
+        .registered_indices;
+
+    let isolate_packages = registered_indices
+        .into_iter()
+        .map(|index| (index, WORKLOAD_PACKAGE_PATH.to_string()))
+        .collect();
+    harness
+        .container_manager_requester
+        .load_workload_isolates(LoadWorkloadIsolatesRequest { isolate_packages })
+        .await
+        .expect("Should start workload isolates");
+
+    let (ratified_container_id, ratified_uds_path) =
+        wait_for_container(HELLOWORLD_BINARY).await.expect("ratified_2 should start");
+    assert_eq!(
+        FakeContainer::get_tracker().len(),
+        2,
+        "Only Setup Isolate and ratified_2 should be started"
+    );
+    let _ratified_client =
+        notify_isolate_ready(ratified_uds_path).await.expect("ratified_2 should be ready");
+    let (caller_container_id, caller_uds_path) =
+        wait_for_container(CALLER_BINARY).await.expect("helloworld should start");
+    let mut caller_client =
+        notify_isolate_ready(caller_uds_path).await.expect("helloworld should be ready");
+
+    let create_request = |service_name: &str, isolate_name: &str, publisher_id: &str| {
+        let mut request = create_random_request(&IsolateServiceInfo {
+            service_name: service_name.to_string(),
+            ..Default::default()
+        });
+        let metadata = request.control_plane_metadata.as_mut().expect("Request has metadata");
+        metadata.destination_isolate_name = isolate_name.to_string();
+        metadata.destination_publisher_id = publisher_id.to_string();
+        request
+    };
+    // FakeJunction echoes the delivered request's metadata in the response.
+    let response = invoke_ez(
+        &mut caller_client,
+        create_request(AUTH_SERVICE, RATIFIED_2_ISOLATE_NAME, V2_RATIFIED_PUBLISHER_ID),
+    )
+    .await
+    .expect("Call to declared dependency should be routed");
+    let metadata = response.control_plane_metadata.expect("Response should have metadata");
+    assert_eq!(metadata.destination_operator_domain, NODE_OPERATOR_DOMAIN);
+    assert_eq!(metadata.destination_publisher_id, V2_RATIFIED_PUBLISHER_ID);
+    assert_eq!(metadata.destination_isolate_name, RATIFIED_2_ISOLATE_NAME);
+
+    for (request, expected_error) in [
+        // AuthService has one local Isolate, but Isolate calls still require isolate_name and
+        // publisher_id.
+        (create_request(AUTH_SERVICE, "", ""), "Failed to find destination isolate service index"),
+        // SetupService is registered on the node, but not in helloworld's dependencies.
+        (
+            create_request(SETUP_SERVICE, SETUP_ISOLATE_NAME, V2_RATIFIED_PUBLISHER_ID),
+            "not defined in the EzManifest",
+        ),
+    ] {
+        let err = invoke_ez(&mut caller_client, request)
+            .await
+            .expect_err("Call without a declared full address should be rejected");
+        assert!(format!("{err:#}").contains(expected_error), "{err:#}");
+    }
+
+    harness.stop().await;
+    for id in [setup_container_id, ratified_container_id, caller_container_id] {
+        ensure_isolate_stopped(id).await.expect("Container should stop");
+    }
+}
+
 /// Returns the environment variables without the EZ_ ones added by the Enforcer.
 fn manifest_variables(env: &[String]) -> Vec<String> {
     env.iter().filter(|e| !e.starts_with("EZ_")).cloned().collect()
@@ -893,4 +1044,37 @@ fn manifest_variables(env: &[String]) -> Vec<String> {
 
 fn to_strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|v| v.to_string()).collect()
+}
+
+fn routing_startup_parameters() -> Vec<IsolateStartupParameters> {
+    vec![
+        setup_startup_parameters(),
+        startup_parameters(V2_RATIFIED_PUBLISHER_ID, RATIFIED_2_ISOLATE_NAME, 1),
+        startup_parameters(HELLOWORLD_DOMAIN, HELLOWORLD_ISOLATE_NAME, 1),
+    ]
+}
+
+/// Waits for `binary_filename` to start and returns its container ID and IsolateEzBridge socket
+/// path.
+async fn wait_for_container(binary_filename: &str) -> Option<(u64, String)> {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let started = FakeContainer::get_tracker().iter().find_map(|entry| {
+                let container = entry.value();
+                if container.binary_filename.as_deref() != Some(binary_filename)
+                    || container.status != Status::Started
+                {
+                    return None;
+                }
+                let uds_path = container.isolate_ez_bridge_enforcer_side_uds_path.clone()?;
+                Some((*entry.key(), uds_path))
+            });
+            if let Some(started) = started {
+                return started;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .ok()
 }

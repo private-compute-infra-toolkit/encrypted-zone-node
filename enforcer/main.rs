@@ -557,9 +557,12 @@ fn main() -> anyhow::Result<()> {
         };
 
         // operator_role is used by the Setup Isolate to request the EZ Node mTLS certificate.
-        let operator_role = match &node_bootstrap {
-            Some(node_bootstrap) => node_bootstrap.fetch_operator_info().await?.operator_role,
-            None => enforcer_inputs.operator_role.clone(),
+        let (operator_role, operator_domain) = match &node_bootstrap {
+            Some(node_bootstrap) => {
+                let operator_info = node_bootstrap.fetch_operator_info().await?;
+                (operator_info.operator_role, operator_info.operator_domain)
+            }
+            None => (enforcer_inputs.operator_role.clone(), String::new()),
         };
         let isolate_startup_parameters = match &node_bootstrap {
             Some(node_bootstrap) => node_bootstrap.fetch_isolate_startup_parameters().await?,
@@ -590,6 +593,7 @@ fn main() -> anyhow::Result<()> {
             shm_slot_size: enforcer_inputs.shm_slot_size,
             shm_payload_threshold: enforcer_inputs.shm_payload_threshold,
             operator_role,
+            operator_domain,
             isolate_startup_parameters,
         };
 

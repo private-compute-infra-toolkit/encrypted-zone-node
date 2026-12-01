@@ -15,6 +15,7 @@
 use anyhow::{ensure, Context, Result};
 use binary_manifest_proto::enforcer::v2::{binary_manifest, BinaryManifest, IsolateDigest};
 use common_proto::enforcer::v2::IsolateType;
+use ez_backend_dependencies_proto::enforcer::v2::ez_backend_dependency::RouteType as RouteTypeV2;
 use ez_backend_dependencies_proto::enforcer::v2::EzBackendDependency as EzBackendDependencyV2;
 use ez_service_spec_proto::enforcer::v2::EzServiceSpec as EzServiceSpecV2;
 use intercepting_services_proto::enforcer::v2::InterceptingServices as InterceptingServicesV2;
@@ -144,6 +145,16 @@ fn convert_backend_dependencies_v2_to_v1(
     for d in deps {
         ensure!(!d.service_name.is_empty(), "service_name cannot be empty in EzBackendDependency");
         ensure!(!d.method_name.is_empty(), "method_name cannot be empty in EzBackendDependency");
+        ensure!(
+            d.route_type() != RouteTypeV2::Unspecified,
+            "route_type must be specified in EzBackendDependency"
+        );
+        if d.route_type() == RouteTypeV2::External {
+            ensure!(
+                !d.operator_domain.is_empty(),
+                "operator_domain cannot be empty in ROUTE_TYPE_EXTERNAL EzBackendDependency"
+            );
+        }
         out.push(EzBackendDependency {
             operator_domain: d.operator_domain,
             publisher_id: d.publisher_id,

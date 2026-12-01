@@ -300,9 +300,15 @@ async fn test_connect_retries_and_succeeds() {
     let uds_path = temp_dir.path().join("test-retry-proxy.sock");
     let connector_path = format!("unix:{}", uds_path.to_str().unwrap());
 
-    let connect_future = GrpcChannelPool::new(connector_path, 1, 30, 1000, 2);
+    let connect_handle = tokio::spawn(GrpcChannelPool::new(
+        connector_path,
+        /*pool_size=*/ 1,
+        /*retry_count=*/ 5,
+        /*retry_delay_ms=*/ 100,
+        /*retry_scaling=*/ 2,
+    ));
 
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
     let (tx, rx) = oneshot::channel();
     let uds = UnixListener::bind(uds_path).unwrap();
     let uds_stream = UnixListenerStream::new(uds);
@@ -316,7 +322,10 @@ async fn test_connect_retries_and_succeeds() {
             .unwrap();
     });
 
-    let result = connect_future.await;
+    let result = tokio::time::timeout(Duration::from_secs(2), connect_handle)
+        .await
+        .expect("UDS retry timed out")
+        .expect("connect task panicked");
     assert!(result.is_ok());
 
     let _ = tx.send(());

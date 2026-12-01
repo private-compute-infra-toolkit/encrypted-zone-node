@@ -24,11 +24,17 @@ message EzBackendDependencies {
 }
 
 message EzBackendDependency {
+  // Required.
   string operator_domain = 1;
+  // Required for ROUTE_TYPE_INTERNAL and ROUTE_TYPE_REMOTE; must be empty for
+  // ROUTE_TYPE_EXTERNAL.
   string publisher_id = 2;
+  // Required for ROUTE_TYPE_INTERNAL and ROUTE_TYPE_REMOTE; must be empty for
+  // ROUTE_TYPE_EXTERNAL.
   string isolate_name = 3;
-
+  // Required.
   string service_name = 4;
+  // Required.
   string method_name = 5;
 
   // RouteType defines how the dependency service should be routed.
@@ -44,11 +50,7 @@ message EzBackendDependency {
     // EZ instance.
     ROUTE_TYPE_REMOTE = 3;
   }
-  // The type of routing to use for this backend dependency.
-  // Currently, this field is only used to distinguish ROUTE_TYPE_EXTERNAL.
-  // It is MANDATORY to set this field to ROUTE_TYPE_EXTERNAL for external
-  // (i.e., outside the encrypted zone) endpoints. For other route types, this
-  // field is optional.
+  // Required. The type of routing to use for this backend dependency.
   RouteType route_type = 6;
 
   // Optional logical label identifying the target endpoint for outbound

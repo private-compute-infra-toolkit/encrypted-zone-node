@@ -79,6 +79,7 @@ const DEV_SHM_PATH: &str = "/dev/shm";
 const RATIFIED_ISOLATE_DOMAIN: &str = "EZ_Trusted";
 const ISOLATE_NAME_ENV_VAR: &str = "EZ_ISOLATE_NAME";
 const PUBLISHER_ID_ENV_VAR: &str = "EZ_PUBLISHER_ID";
+const EZ_USE_MANIFEST_V2: &str = "EZ_USE_MANIFEST_V2";
 
 #[derive(Debug, Derivative)]
 #[derivative(Clone(bound = ""))]
@@ -130,6 +131,8 @@ pub struct ContainerManagerArgs {
     pub shm_slot_size: u64,
     pub shm_payload_threshold: u64,
     pub operator_role: String,
+    /// Manifest V2 only.
+    pub operator_domain: String,
 }
 
 /// Arguments that describe the shape of shared memory to be used between
@@ -222,6 +225,9 @@ impl<ContainerT: Container + 'static> ContainerManager<ContainerT> {
                     "IsolateRuntimeConfigs are not supported with Manifest V2; \
                      use IsolateStartupParameters instead"
                 );
+                args.isolate_service_mapper
+                    .set_node_operator_domain(args.operator_domain)
+                    .context("Failed to enable Manifest v2 routing")?;
                 let setup_manifest = SetupManifest::load_from_path(setup_isolate_manifest_path)
                     .context("Failed to load v2 setup isolate manifest")?;
                 let mut parsed_isolate = setup_manifest
@@ -274,12 +280,28 @@ impl<ContainerT: Container + 'static> ContainerManager<ContainerT> {
         // Built after the Setup Isolate is registered so that the client can resolve its
         // BinaryServicesIndex.
         if let Some((publisher_id, isolate_name, service_name)) = setup_isolate_target {
-            isolate_mngr.setup_isolate_client = Some(SetupIsolateClient::new(
-                isolate_mngr.isolate_junction.clone(),
-                publisher_id,
-                isolate_name,
-                service_name,
-            ));
+            let client = if isolate_mngr.is_manifest_v2 {
+                let operator_domain = isolate_mngr
+                    .isolate_service_mapper
+                    .node_operator_domain()
+                    .context("Node operator domain is not set for Manifest v2")?
+                    .to_string();
+                SetupIsolateClient::new_v2(
+                    isolate_mngr.isolate_junction.clone(),
+                    operator_domain,
+                    publisher_id,
+                    isolate_name,
+                    service_name,
+                )
+            } else {
+                SetupIsolateClient::new(
+                    isolate_mngr.isolate_junction.clone(),
+                    publisher_id,
+                    isolate_name,
+                    service_name,
+                )
+            };
+            isolate_mngr.setup_isolate_client = Some(client);
         }
 
         // Spawn to avoid blocking the constructor
@@ -432,12 +454,10 @@ impl<ContainerT: Container + 'static> ContainerManager<ContainerT> {
             indices.push(index);
         }
 
-        for isolate in &isolates {
+        for (isolate, binary_services_index) in isolates.iter().zip(&indices) {
             self.process_binary_backend_dependencies(
-                isolate.publisher_id.clone(),
-                isolate.isolate_name.clone(),
-                isolate.service_specs.clone(),
-                isolate.ez_backend_dependencies.clone(),
+                *binary_services_index,
+                &isolate.ez_backend_dependencies,
             )
             .await
             .context("Failed to add backend dependencies for binary services index")?;
@@ -542,6 +562,9 @@ impl<ContainerT: Container + 'static> ContainerManager<ContainerT> {
                 serialize_backend_dependencies(isolate.ez_backend_dependencies.clone())?;
             env_vars.push(format!("EZ_BACKEND_DEPENDENCIES={}", serialized_deps));
         }
+        if self.is_manifest_v2 {
+            env_vars.push(format!("{EZ_USE_MANIFEST_V2}=true"));
+        }
         env_vars.push(format!("EZ_OPERATOR_ROLE={}", self.operator_role));
         env_vars
             .push(format!("{ISOLATE_NAME_ENV_VAR}={}", sanitize_env_value(&isolate.isolate_name)));
@@ -585,6 +608,15 @@ impl<ContainerT: Container + 'static> ContainerManager<ContainerT> {
         service_specs: Vec<EzServiceSpec>,
         is_ratified_binary: bool,
     ) -> Result<(DataScopeType, BinaryServicesIndex)> {
+        let operator_domain = if self.is_manifest_v2 {
+            self.isolate_service_mapper
+                .node_operator_domain()
+                .context("Node operator domain is not set for Manifest v2")?
+                .to_string()
+        } else {
+            // In Manifest v1, services are registered under publisher_id.
+            publisher_id.clone()
+        };
         let mut strictest_input_scope = DataScopeType::Unspecified;
         let mut strictest_output_scope = DataScopeType::Unspecified;
         let mut isolate_service_infos = vec![];
@@ -593,7 +625,7 @@ impl<ContainerT: Container + 'static> ContainerManager<ContainerT> {
             strictest_input_scope = DataScopeType::Public;
             strictest_output_scope = DataScopeType::Public;
             isolate_service_infos.push(IsolateServiceInfo {
-                operator_domain: publisher_id.clone(),
+                operator_domain: operator_domain.clone(),
                 service_name: "".to_string(),
                 isolate_name: isolate_name.clone(),
                 publisher_id: publisher_id.clone(),
@@ -605,7 +637,7 @@ impl<ContainerT: Container + 'static> ContainerManager<ContainerT> {
                 strictest_input_scope = max(strictest_input_scope, input_scope);
                 strictest_output_scope = max(strictest_output_scope, output_scope);
                 isolate_service_infos.push(IsolateServiceInfo {
-                    operator_domain: publisher_id.clone(),
+                    operator_domain: operator_domain.clone(),
                     service_name: service_spec.service_name.clone(),
                     isolate_name: isolate_name.clone(),
                     publisher_id: publisher_id.clone(),
@@ -647,20 +679,9 @@ impl<ContainerT: Container + 'static> ContainerManager<ContainerT> {
 
     async fn process_binary_backend_dependencies(
         &self,
-        publisher_id: String,
-        isolate_name: String,
-        service_specs: Vec<EzServiceSpec>,
-        backend_dependencies: Vec<EzBackendDependency>,
+        binary_services_index: BinaryServicesIndex,
+        backend_dependencies: &[EzBackendDependency],
     ) -> Result<()> {
-        let binary_services_index = self
-            .get_binary_services_index_from_first_isolate_info(
-                publisher_id.to_string(),
-                isolate_name,
-                service_specs,
-            )
-            .await
-            .context("Failed to fetch binary services index during post manifest processing")?;
-
         for backend_dependency in backend_dependencies.iter() {
             let route_type = RouteType::try_from(backend_dependency.route_type)
                 .unwrap_or(RouteType::Unspecified);
@@ -701,33 +722,6 @@ impl<ContainerT: Container + 'static> ContainerManager<ContainerT> {
             }
         }
         Ok(())
-    }
-
-    async fn get_binary_services_index_from_first_isolate_info(
-        &self,
-        publisher_id: String,
-        isolate_name: String,
-        service_specs: Vec<EzServiceSpec>,
-    ) -> Result<BinaryServicesIndex> {
-        let first_isolate_info = if service_specs.is_empty() {
-            IsolateServiceInfo {
-                operator_domain: publisher_id.clone(),
-                service_name: "".to_string(),
-                isolate_name: isolate_name.clone(),
-                publisher_id: publisher_id.clone(),
-            }
-        } else {
-            IsolateServiceInfo {
-                operator_domain: publisher_id.clone(),
-                service_name: service_specs[0].service_name.clone(),
-                isolate_name: isolate_name.clone(),
-                publisher_id: publisher_id.clone(),
-            }
-        };
-        self.isolate_service_mapper
-            .get_binary_index(&first_isolate_info)
-            .await
-            .context("Failed to fetch binary services index from first isolate info")
     }
 
     /// Processes requests from IsolateJunction

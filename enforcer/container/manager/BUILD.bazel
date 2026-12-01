@@ -201,6 +201,7 @@ rust_test(
         "//enforcer/manifest_parser",
         "//enforcer/setup_isolate_client",
         "//enforcer/v1:manifest_rust",
+        "//enforcer/v2:ez_backend_dependencies_rust_proto",
         "@crates//:tokio",
     ],
 )

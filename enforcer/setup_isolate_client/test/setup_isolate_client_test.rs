@@ -85,6 +85,32 @@ async fn test_validate_isolate_endorsement_success() {
 }
 
 #[tokio::test]
+async fn test_new_v2_populates_operator_domain() {
+    let expected_res = ValidateIsolateEndorsementResponse::default();
+    let junction =
+        MockJunction::new(Ok(create_valid_invoke_response(expected_res.encode_to_vec())));
+    let last_request = junction.last_request.clone();
+    let client = SetupIsolateClient::new_v2(
+        Box::new(junction),
+        "node.example".to_string(),
+        "PCIT".to_string(),
+        "setup-isolate".to_string(),
+        "SetupService".to_string(),
+    );
+    client
+        .validate_isolate_endorsement(ValidateIsolateEndorsementRequest::default())
+        .await
+        .expect("RPC failed");
+
+    let invoked = last_request.lock().unwrap().clone().expect("No request invoked");
+    let cpm = invoked.control_plane_metadata.expect("Missing metadata");
+    assert_eq!(cpm.destination_operator_domain, "node.example");
+    assert_eq!(cpm.destination_publisher_id, "PCIT");
+    assert_eq!(cpm.destination_isolate_name, "setup-isolate");
+    assert_eq!(cpm.destination_service_name, "SetupService");
+}
+
+#[tokio::test]
 async fn test_fetch_mtls_certificate_success() {
     let expected_res = FetchTlsCertificateResponse {
         certificate_chain: vec![b"leaf-der".to_vec(), b"intermediate-der".to_vec()],

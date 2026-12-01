@@ -134,6 +134,8 @@ fn close_range_and_procfs_fallback_set_cloexec_and_close_fds() {
     let dup_fd = unsafe { libc::dup(fd) };
     assert!(dup_fd >= 0);
     let dup_fd_u32 = dup_fd as libc::c_uint;
+    let pipe_target = std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap();
+    let dup_fd_target = || std::fs::read_link(format!("/proc/self/fd/{dup_fd}")).ok();
     std::thread::spawn(move || {
         container_custom::close_range_procfs_fallback(
             dup_fd_u32,
@@ -144,9 +146,12 @@ fn close_range_and_procfs_fallback_set_cloexec_and_close_fds() {
     })
     .join()
     .unwrap();
+    // `CLOSE_RANGE_UNSHARE` closed the descriptor only in the table of the spawned thread.
+    assert_eq!(dup_fd_target(), Some(pipe_target.clone()));
     container_custom::close_range_procfs_fallback(dup_fd_u32, dup_fd_u32, 0).unwrap();
-    // SAFETY: `dup_fd` was just closed, so `fcntl(F_GETFD)` must return -1 with EBADF.
-    assert_eq!(unsafe { libc::fcntl(dup_fd, libc::F_GETFD) }, -1);
+    // Other tests run in this process and can already have reused the number of the closed
+    // descriptor, so check that it no longer refers to the pipe instead of expecting EBADF.
+    assert_ne!(dup_fd_target(), Some(pipe_target));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

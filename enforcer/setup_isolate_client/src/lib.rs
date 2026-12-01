@@ -34,6 +34,7 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct SetupIsolateClient {
     junction: Arc<Box<dyn Junction>>,
+    operator_domain: Arc<str>,
     publisher_id: Arc<str>,
     isolate_name: Arc<str>,
     service_name: Arc<str>,
@@ -41,12 +42,27 @@ pub struct SetupIsolateClient {
 }
 
 impl SetupIsolateClient {
-    /// Creates a new [`SetupIsolateClient`].
+    /// Creates a new [`SetupIsolateClient`] for Manifest v1.
     ///
     /// The setup isolate's [`BinaryServicesIndex`] is resolved here, so the client must be
     /// created only after the setup isolate's services have been registered.
     pub fn new(
         junction: Box<dyn Junction>,
+        publisher_id: String,
+        isolate_name: String,
+        service_name: String,
+    ) -> Self {
+        let operator_domain = publisher_id.clone();
+        Self::new_v2(junction, operator_domain, publisher_id, isolate_name, service_name)
+    }
+
+    /// Creates a new [`SetupIsolateClient`] for Manifest v2.
+    ///
+    /// The setup isolate's [`BinaryServicesIndex`] is resolved here, so the client must be
+    /// created only after the setup isolate's services have been registered.
+    pub fn new_v2(
+        junction: Box<dyn Junction>,
+        operator_domain: String,
         publisher_id: String,
         isolate_name: String,
         service_name: String,
@@ -57,6 +73,7 @@ impl SetupIsolateClient {
         });
         Self {
             junction: Arc::new(junction),
+            operator_domain: operator_domain.into(),
             publisher_id: publisher_id.into(),
             isolate_name: isolate_name.into(),
             service_name: service_name.into(),
@@ -98,8 +115,7 @@ impl SetupIsolateClient {
                 requester_spiffe: String::new(),
                 requester_is_local: true,
                 responder_is_local: true,
-                // TODO: b/562279963 - Until we support empty domain for routing.
-                destination_operator_domain: self.publisher_id.to_string(),
+                destination_operator_domain: self.operator_domain.to_string(),
                 destination_publisher_id: self.publisher_id.to_string(),
                 destination_isolate_name: self.isolate_name.to_string(),
                 destination_service_name: self.service_name.to_string(),

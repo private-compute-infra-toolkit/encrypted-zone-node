@@ -436,6 +436,7 @@ pub async fn create_fake_container_manager(
         shm_slot_size: SHM_SLOT_SIZE,
         shm_payload_threshold: SHM_PAYLOAD_THRESHOLD,
         operator_role: "PRIMARY".to_string(),
+        operator_domain: String::new(),
         isolate_startup_parameters: HashMap::new(),
     };
     let _cm = ContainerManager::<FakeContainer>::start(container_manager_args)
@@ -689,7 +690,9 @@ pub fn create_mock_container_manager_requester(
             match req {
                 ContainerManagerRequest::LoadWorkloadManifests { resp, .. } => {
                     let res = manifest_result
-                        .map_err(|e| anyhow::anyhow!(e))
+                        .map_err(|e| {
+                            anyhow::anyhow!(e).context("Failed to load workload manifests")
+                        })
                         .map(|_| LoadWorkloadManifestsResponse { registered_indices: vec![] });
                     let _ = resp.send(res);
                 }

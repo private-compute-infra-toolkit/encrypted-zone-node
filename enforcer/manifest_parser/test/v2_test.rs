@@ -18,6 +18,7 @@ use binary_manifest_proto::enforcer::v2::{
     binary_manifest, BinaryManifest, IsolateDigest, RatifiedControls, SetupControls,
 };
 use common_proto::enforcer::v2::IsolateType;
+use ez_backend_dependencies_proto::enforcer::v2::ez_backend_dependency::RouteType;
 use ez_service_spec_proto::enforcer::v2::{EzMethodSpec, EzServiceSpec};
 use intercepting_services_proto::enforcer::v2::InterceptingServices;
 use manifest_parser::v2::{
@@ -299,4 +300,21 @@ fn test_v2_empty_service_or_method_name_fails() {
         manifest.service_specs = vec![service_spec];
         assert!(ParsedIsolate::try_from(manifest).is_err());
     }
+}
+
+#[test]
+fn test_v2_unspecified_route_type_fails() {
+    let mut manifest = load_manifest(V2_RATIFIED_PUBSUB_BROKER_JSON_PATH);
+    manifest.ez_backend_dependencies[0].route_type = RouteType::Unspecified.into();
+    let err = ParsedIsolate::try_from(manifest).unwrap_err();
+    assert!(err.to_string().contains("route_type must be specified"), "{err}");
+}
+
+#[test]
+fn test_v2_external_dependency_without_operator_domain_fails() {
+    let mut manifest = load_manifest(V2_RATIFIED_PUBSUB_BROKER_JSON_PATH);
+    manifest.ez_backend_dependencies[0].operator_domain.clear();
+    manifest.ez_backend_dependencies[0].target_label = "cdpush-watcher".to_string();
+    let err = ParsedIsolate::try_from(manifest).unwrap_err();
+    assert!(err.to_string().contains("operator_domain cannot be empty"), "{err}");
 }

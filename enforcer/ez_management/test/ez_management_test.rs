@@ -463,7 +463,7 @@ async fn test_container_manager_errors() {
     assert_load_failed(
         ctx.client.load_packages().await,
         LoadIsolatesError::ManifestParsingFailure,
-        "CM manifest rejection",
+        "Failed to load workload manifests: CM manifest rejection",
     );
 
     // Container manager returns empty registered indices so get_package_binary_index fails.

@@ -199,7 +199,14 @@ impl Interceptor {
 impl Interceptor {
     /// Add interceptor. Only Opaque Isolate services can be intercepted. Only Ratified Isolate
     /// services can act as interceptors.
-    pub async fn add_interceptor(&self, interceptor_info: InterceptingServices) -> Result<()> {
+    pub async fn add_interceptor(&self, mut interceptor_info: InterceptingServices) -> Result<()> {
+        for operator_domain in [
+            &mut interceptor_info.intercepting_operator_domain,
+            &mut interceptor_info.interceptor_operator_domain,
+        ] {
+            *operator_domain =
+                self.isolate_service_mapper.effective_operator_domain(operator_domain).to_string();
+        }
         self.validate_intercepting_info(interceptor_info.clone()).await?;
 
         let opaque_service_info = IsolateServiceInfo {
@@ -231,12 +238,17 @@ impl Interceptor {
         request: &mut T,
         request_type: RequestType,
     ) {
-        let target_service_info = IsolateServiceInfo {
+        let mut target_service_info = IsolateServiceInfo {
             operator_domain: request.operator_domain(),
             service_name: request.service_name(),
             isolate_name: request.isolate_name(),
             publisher_id: request.publisher_id(),
         };
+        if let Some(node_operator_domain) = self.isolate_service_mapper.node_operator_domain() {
+            if target_service_info.operator_domain.is_empty() {
+                target_service_info.operator_domain = node_operator_domain.to_string();
+            }
+        }
 
         let interceptor_info_reader = self.interceptor_info.read().await;
         let interceptor_info = if let Some(info) = interceptor_info_reader.get(&target_service_info)
@@ -287,12 +299,21 @@ impl Interceptor {
             isolate_name: interceptor_info.intercepting_isolate_name,
             publisher_id: interceptor_info.intercepting_publisher_id,
         };
+        let opaque_service_index =
+            self.isolate_service_mapper.get_service_index(&opaque_service_info).await;
         if let Some(opaque_binary_service_index) =
-            self.isolate_service_mapper.get_binary_index(&opaque_service_info).await
+            opaque_service_index.and_then(|index| index.get_binary_services_index())
         {
             if opaque_binary_service_index.is_ratified_binary() {
                 anyhow::bail!("Intercepting Ratified Isolate services is not allowed")
             }
+        }
+        // In Manifest v2, Isolates send the full address of a service, so a rule for an
+        // unregistered address would not intercept their requests.
+        if self.isolate_service_mapper.node_operator_domain().is_some()
+            && opaque_service_index.is_none()
+        {
+            anyhow::bail!("Unrecognized service {opaque_service_info} in InterceptingServices")
         }
 
         let ratified_service_info = IsolateServiceInfo {

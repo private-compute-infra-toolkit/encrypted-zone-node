@@ -36,6 +36,8 @@ const QUALIFIED_RATIFIED_DOMAIN: &str = "qualified.ratified.domain";
 const QUALIFIED_RATIFIED_SERVICE: &str = "QualifiedRatifiedService";
 const QUALIFIED_RATIFIED_ISOLATE: &str = "ratified_iso";
 const QUALIFIED_RATIFIED_PUBLISHER: &str = "ratified_pub";
+const NODE_OPERATOR_DOMAIN: &str = "node.example";
+const OTHER_OPAQUE_ISOLATE: &str = "other_opaque_iso";
 
 #[tokio::test]
 async fn test_add_interceptor_success() {
@@ -444,6 +446,91 @@ fn test_invoke_ez_request_targetable_without_metadata() {
     assert_eq!(req_pub.publisher_id(), "PubTest");
 }
 
+#[tokio::test]
+async fn test_v2_intercepts_by_full_address() {
+    let interceptor = setup_v2_interceptor().await.expect("Interceptor should be set up");
+    interceptor
+        .add_interceptor(v2_intercepting_services())
+        .await
+        .expect("Rule with empty operator domains should be added");
+
+    // EzPublicApi requests carry no isolate_name or publisher_id.
+    for operator_domain in ["", NODE_OPERATOR_DOMAIN] {
+        let mut call_request = CallRequest {
+            operator_domain: operator_domain.to_string(),
+            service_name: OPAQUE_SERVICE.to_string(),
+            ..Default::default()
+        };
+        interceptor.replace_with_interceptor(&mut call_request, RequestType::Unary).await;
+        assert_eq!(call_request.operator_domain, NODE_OPERATOR_DOMAIN);
+        assert_eq!(call_request.service_name, RATIFIED_INTERCEPTOR_SERVICE);
+        assert_eq!(call_request.isolate_name, QUALIFIED_RATIFIED_ISOLATE);
+        assert_eq!(call_request.method_name, UNARY);
+    }
+
+    let invoke_ez_request = |isolate_name: &str| InvokeEzRequest {
+        control_plane_metadata: Some(ControlPlaneMetadata {
+            destination_service_name: OPAQUE_SERVICE.to_string(),
+            destination_isolate_name: isolate_name.to_string(),
+            destination_publisher_id: QUALIFIED_OPAQUE_PUBLISHER.to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut request = invoke_ez_request(QUALIFIED_OPAQUE_ISOLATE);
+    interceptor.replace_with_interceptor(&mut request, RequestType::Streaming).await;
+    assert_eq!(request.operator_domain(), NODE_OPERATOR_DOMAIN);
+    assert_eq!(request.service_name(), RATIFIED_INTERCEPTOR_SERVICE);
+    assert_eq!(request.isolate_name(), QUALIFIED_RATIFIED_ISOLATE);
+    assert_eq!(request.publisher_id(), QUALIFIED_RATIFIED_PUBLISHER);
+    assert_eq!(request.control_plane_metadata.unwrap().destination_method_name, STREAMING);
+
+    // The same service of another Isolate is not intercepted.
+    let mut request = invoke_ez_request(OTHER_OPAQUE_ISOLATE);
+    interceptor.replace_with_interceptor(&mut request, RequestType::Streaming).await;
+    assert_eq!(request.service_name(), OPAQUE_SERVICE);
+    assert_eq!(request.isolate_name(), OTHER_OPAQUE_ISOLATE);
+}
+
+#[tokio::test]
+async fn test_v2_add_interceptor_requires_registered_addresses() {
+    let interceptor = setup_v2_interceptor().await.expect("Interceptor should be set up");
+
+    for (interceptor_info, expected_error) in [
+        (
+            InterceptingServices {
+                interceptor_isolate_name: String::new(),
+                interceptor_publisher_id: String::new(),
+                ..v2_intercepting_services()
+            },
+            "Unrecognized Ratified Service provided in InterceptingServices",
+        ),
+        (
+            InterceptingServices {
+                intercepting_isolate_name: String::new(),
+                intercepting_publisher_id: String::new(),
+                ..v2_intercepting_services()
+            },
+            "Unrecognized service",
+        ),
+        (
+            InterceptingServices {
+                intercepting_operator_domain: "EXTERNAL_SERVICE".to_string(),
+                intercepting_isolate_name: String::new(),
+                intercepting_publisher_id: String::new(),
+                ..v2_intercepting_services()
+            },
+            "Unrecognized service",
+        ),
+    ] {
+        let err = interceptor
+            .add_interceptor(interceptor_info)
+            .await
+            .expect_err("Rule with an unregistered address should be rejected");
+        assert!(format!("{err:#}").contains(expected_error), "{err:#}");
+    }
+}
+
 async fn setup_interceptor_with_populated_mapper() -> Result<Interceptor> {
     let mapper = IsolateServiceMapper::default();
     mapper
@@ -510,4 +597,49 @@ async fn setup_interceptor_with_populated_mapper() -> Result<Interceptor> {
         .await?;
 
     Ok(Interceptor::new(mapper))
+}
+
+/// Manifest v2 mapper with two Opaque Isolates serving `OPAQUE_SERVICE` and a Ratified Isolate.
+async fn setup_v2_interceptor() -> Result<Interceptor> {
+    let isolate_service_mapper = IsolateServiceMapper::default();
+    isolate_service_mapper.set_node_operator_domain(NODE_OPERATOR_DOMAIN.to_string())?;
+    for (service_name, isolate_name, publisher_id, is_ratified) in [
+        (OPAQUE_SERVICE, QUALIFIED_OPAQUE_ISOLATE, QUALIFIED_OPAQUE_PUBLISHER, false),
+        (OPAQUE_SERVICE, OTHER_OPAQUE_ISOLATE, QUALIFIED_OPAQUE_PUBLISHER, false),
+        (
+            RATIFIED_INTERCEPTOR_SERVICE,
+            QUALIFIED_RATIFIED_ISOLATE,
+            QUALIFIED_RATIFIED_PUBLISHER,
+            true,
+        ),
+    ] {
+        isolate_service_mapper
+            .new_binary_index(
+                vec![IsolateServiceInfo {
+                    operator_domain: NODE_OPERATOR_DOMAIN.to_string(),
+                    service_name: service_name.to_string(),
+                    isolate_name: isolate_name.to_string(),
+                    publisher_id: publisher_id.to_string(),
+                }],
+                is_ratified,
+                publisher_id.to_string(),
+                isolate_name.to_string(),
+            )
+            .await?;
+    }
+    Ok(Interceptor::new(isolate_service_mapper))
+}
+
+fn v2_intercepting_services() -> InterceptingServices {
+    InterceptingServices {
+        intercepting_service_name: OPAQUE_SERVICE.to_string(),
+        intercepting_isolate_name: QUALIFIED_OPAQUE_ISOLATE.to_string(),
+        intercepting_publisher_id: QUALIFIED_OPAQUE_PUBLISHER.to_string(),
+        interceptor_service_name: RATIFIED_INTERCEPTOR_SERVICE.to_string(),
+        interceptor_isolate_name: QUALIFIED_RATIFIED_ISOLATE.to_string(),
+        interceptor_publisher_id: QUALIFIED_RATIFIED_PUBLISHER.to_string(),
+        interceptor_method_for_unary: UNARY.to_string(),
+        interceptor_method_for_streaming: STREAMING.to_string(),
+        ..Default::default()
+    }
 }

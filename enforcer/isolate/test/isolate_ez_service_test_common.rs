@@ -75,6 +75,7 @@ pub struct MockExternalProxy {
     pub received_from_bridge_count: Arc<AtomicUsize>,
     pub delay: Arc<Mutex<Duration>>,
     pub observed_target_labels: Arc<Mutex<Vec<String>>>,
+    pub last_request: Arc<Mutex<Option<InvokeEzRequest>>>,
 }
 
 #[tonic::async_trait]
@@ -86,6 +87,7 @@ impl ExternalProxyChannel for MockExternalProxy {
         timeout: Option<std::time::Instant>,
     ) -> Result<InvokeEzResponse, ExternalProxyConnectorError> {
         self.call_count.fetch_add(1, Ordering::SeqCst);
+        *self.last_request.lock().unwrap() = Some(request.clone());
         if let Some(t) = timeout {
             let delay = *self.delay.lock().unwrap();
             if std::time::Instant::now() + delay > t {
@@ -160,6 +162,7 @@ pub struct MockEzToEzOutboundHandler {
     pub delay: Arc<Mutex<Duration>>,
     pub connect_target_labels: Arc<Mutex<Vec<String>>>,
     pub observed_target_labels: Arc<Mutex<Vec<String>>>,
+    pub last_request: Arc<Mutex<Option<InvokeEzRequest>>>,
 }
 
 #[tonic::async_trait]
@@ -170,6 +173,7 @@ impl OutboundEzToEzClient for MockEzToEzOutboundHandler {
         timeout: Option<std::time::Instant>,
     ) -> anyhow::Result<InvokeEzResponse> {
         self.call_count.fetch_add(1, Ordering::SeqCst);
+        *self.last_request.lock().unwrap() = Some(request.clone());
         if let Some(t) = timeout {
             let delay = *self.delay.lock().unwrap();
             if std::time::Instant::now() + delay > t {
