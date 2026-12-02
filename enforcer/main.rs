@@ -205,6 +205,15 @@ struct EnforcerInputs {
     )]
     ez_to_ez_per_unary_tls: bool,
 
+    #[arg(
+        long,
+        help = "Initial maximum number of locally initiated HTTP/2 send streams allowed on \
+                outbound EZ-to-EZ TLS channels before receiving the server's initial HTTP/2 \
+                SETTINGS frame. Setting this to 0 holds outbound request HEADERS/DATA frames \
+                until server SETTINGS arrives. Uses hyper's default when unset."
+    )]
+    ez_http2_initial_max_send_streams: Option<usize>,
+
     // SPIFFE ID follows the SPIFFE SPEC https://spiffe.io/docs/latest/spiffe-specs/spiffe-id/#2-spiffe-identity
     // Example: spiffe://prod.google.com.tca.staging.aws.pcit.goog/operator/prod.google.com/prober-staging/publisher/google.com/pcit-release-bot/workload/attestation-verification-service-prober-staging
     #[arg(
@@ -450,7 +459,10 @@ fn main() -> anyhow::Result<()> {
                         enforcer_inputs.ez_to_ez_per_unary_tls,
                         max_decoding_message_size,
                     )
-                    .await?,
+                    .await?
+                    .with_http2_initial_max_send_streams(
+                        enforcer_inputs.ez_http2_initial_max_send_streams,
+                    ),
                 ))
             } else {
                 None

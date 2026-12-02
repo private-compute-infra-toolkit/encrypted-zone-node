@@ -39,6 +39,16 @@ pub const ENV_PROXY_CONNECT_RETRY_SCALING: &str = "PROXY_CONNECT_RETRY_SCALING";
 
 const TLS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Configuration options for outbound TLS gRPC channels.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TlsChannelOptions {
+    /// Initial maximum number of locally initiated HTTP/2 send streams allowed before
+    /// receiving the server's initial `SETTINGS` frame. When `None`, uses `hyper`'s default.
+    /// Setting this to `Some(0)` holds outbound request `HEADERS`/`DATA` frames until the
+    /// server's initial `SETTINGS` frame arrives.
+    pub http2_initial_max_send_streams: Option<usize>,
+}
+
 /// Holds a pool of tonic::Channels to a gRPC server.
 /// Provides an interface for round-robin selection of channels.
 #[derive(Clone, Debug)]
@@ -93,16 +103,40 @@ impl GrpcChannelPool {
         ssl_connector: SslConnector,
         sni: String,
     ) -> Result<Self> {
+        Self::new_tls_with_options(
+            address,
+            pool_size,
+            RetryConfig {
+                retry_count,
+                retry_delay_ms: retry_initial_delay_ms,
+                retry_scaling: retry_multiplier,
+            },
+            ssl_connector,
+            sni,
+            TlsChannelOptions::default(),
+        )
+        .await
+    }
+
+    async fn new_tls_with_options(
+        address: String,
+        pool_size: usize,
+        retry: RetryConfig,
+        ssl_connector: SslConnector,
+        sni: String,
+        options: TlsChannelOptions,
+    ) -> Result<Self> {
         let mut channels = Vec::new();
         for _ in 0..pool_size {
             channels.push(
-                connect_tls(
+                connect_tls_with_options(
                     address.clone(),
-                    retry_count,
-                    retry_multiplier,
-                    retry_initial_delay_ms,
+                    retry.retry_count,
+                    retry.retry_scaling,
+                    retry.retry_delay_ms,
                     ssl_connector.clone(),
                     sni.clone(),
+                    options,
                 )
                 .await?,
             );
@@ -116,15 +150,31 @@ impl GrpcChannelPool {
         ssl_connector: SslConnector,
         sni: String,
     ) -> Result<Self> {
-        let retry = retry_config_from_env();
-        Self::new_tls(
-            address.to_string(),
-            DEFAULT_POOL_SIZE,
-            retry.retry_count,
-            retry.retry_scaling,
-            retry.retry_delay_ms,
+        Self::new_tls_from_env_with_options(
+            address,
             ssl_connector,
             sni,
+            TlsChannelOptions::default(),
+        )
+        .await
+    }
+
+    /// Creates a new GrpcChannelPool with TLS enabled and explicit TLS channel options by reading
+    /// retry configuration from environment variables.
+    pub async fn new_tls_from_env_with_options(
+        address: &str,
+        ssl_connector: SslConnector,
+        sni: String,
+        options: TlsChannelOptions,
+    ) -> Result<Self> {
+        let retry = retry_config_from_env();
+        Self::new_tls_with_options(
+            address.to_string(),
+            DEFAULT_POOL_SIZE,
+            retry,
+            ssl_connector,
+            sni,
+            options,
         )
         .await
     }
@@ -193,14 +243,27 @@ pub async fn connect_tls_from_env(
     ssl_connector: SslConnector,
     sni: String,
 ) -> Result<Channel> {
+    connect_tls_from_env_with_options(address, ssl_connector, sni, TlsChannelOptions::default())
+        .await
+}
+
+/// Establishes a single TLS-enabled connection to a gRPC service with explicit TLS channel
+/// options by reading retry configuration from environment variables.
+pub async fn connect_tls_from_env_with_options(
+    address: &str,
+    ssl_connector: SslConnector,
+    sni: String,
+    options: TlsChannelOptions,
+) -> Result<Channel> {
     let retry = retry_config_from_env();
-    connect_tls(
+    connect_tls_with_options(
         address.to_string(),
         retry.retry_count,
         retry.retry_scaling,
         retry.retry_delay_ms,
         ssl_connector,
         sni,
+        options,
     )
     .await
 }
@@ -215,6 +278,29 @@ pub async fn connect_tls(
     ssl_connector: SslConnector,
     sni: String,
 ) -> Result<Channel> {
+    connect_tls_with_options(
+        address,
+        retry_count,
+        retry_multiplier,
+        initial_delay_ms,
+        ssl_connector,
+        sni,
+        TlsChannelOptions::default(),
+    )
+    .await
+}
+
+/// Establishes a single TLS-enabled connection to a gRPC service with configurable retry
+/// parameters and explicit TLS channel options, returning the channel.
+pub async fn connect_tls_with_options(
+    address: String,
+    retry_count: usize,
+    retry_multiplier: u64,
+    initial_delay_ms: u64,
+    ssl_connector: SslConnector,
+    sni: String,
+    options: TlsChannelOptions,
+) -> Result<Channel> {
     log::info!("Attempting to connect to gRPC service (TLS) at {}...", address);
 
     // TokioRetry's ExponentialBackoff arguments swap the from and factor usage.
@@ -223,7 +309,7 @@ pub async fn connect_tls(
         .take(retry_count);
 
     let channel = if let Some(path) = address.strip_prefix("unix:") {
-        connect_uds_tls(path, retry_strategy, ssl_connector, sni).await?
+        connect_uds_tls(path, retry_strategy, ssl_connector, sni, options).await?
     } else {
         anyhow::bail!("TLS over TCP is not supported yet.");
     };
@@ -232,8 +318,17 @@ pub async fn connect_tls(
     Ok(channel)
 }
 
-/// Creates an endpoint for a Unix Domain Socket with a specified header list size, and when is_proxied_tunnel is true, it'll disable http2 adaptive window, and sets 64MiB/128MiB window size.
-fn create_uds_endpoint(header_list_size: u32, is_proxied_tunnel: bool) -> Result<Endpoint> {
+/// Creates an endpoint for a Unix Domain Socket with a specified header list size.
+///
+/// When `is_proxied_tunnel` is true, disables HTTP/2 adaptive windowing and sets 64MiB/128MiB
+/// initial window sizes. When `http2_initial_max_send_streams` is `Some(val)`, configures HTTP/2
+/// `initial_max_send_streams(val)` on the endpoint (setting `0` holds outbound request frames
+/// until the server's initial `SETTINGS` frame arrives).
+fn create_uds_endpoint(
+    header_list_size: u32,
+    is_proxied_tunnel: bool,
+    http2_initial_max_send_streams: Option<usize>,
+) -> Result<Endpoint> {
     // UDS connections in tonic require a URI, but the host part is ignored.
     // We use http://localhost as a base URI and use the captured socket_path for connecting.
     let mut builder = Endpoint::from_static("http://localhost");
@@ -247,6 +342,9 @@ fn create_uds_endpoint(header_list_size: u32, is_proxied_tunnel: bool) -> Result
             .http2_adaptive_window(false)
             .initial_stream_window_size(INITIAL_STREAM_WINDOW_SIZE)
             .initial_connection_window_size(INITIAL_CONNECTION_WINDOW_SIZE);
+    }
+    if let Some(initial_max_send_streams) = http2_initial_max_send_streams {
+        builder = builder.http2_initial_max_send_streams(initial_max_send_streams);
     }
     Ok(builder.http2_max_header_list_size(header_list_size))
 }
@@ -265,17 +363,19 @@ async fn connect_uds(
         async move {
             // UDS connections in tonic require a URI, but the host part is ignored.
             // We use http://localhost as a base URI and use the captured socket_path for connecting.
-            create_uds_endpoint(DEFAULT_MAX_HEADER_LIST_SIZE, /*is_proxied_tunnel=*/ false)?
-                .connect_with_connector(service_fn(move |_: Uri| {
-                    let socket_path = socket_path.clone();
-                    async move {
-                        Ok::<_, std::io::Error>(TokioIo::new(
-                            UnixStream::connect(socket_path).await?,
-                        ))
-                    }
-                }))
-                .await
-                .context("Failed to connect to UDS endpoint")
+            create_uds_endpoint(
+                DEFAULT_MAX_HEADER_LIST_SIZE,
+                /*is_proxied_tunnel=*/ false,
+                /*http2_initial_max_send_streams=*/ None,
+            )?
+            .connect_with_connector(service_fn(move |_: Uri| {
+                let socket_path = socket_path.clone();
+                async move {
+                    Ok::<_, std::io::Error>(TokioIo::new(UnixStream::connect(socket_path).await?))
+                }
+            }))
+            .await
+            .context("Failed to connect to UDS endpoint")
         }
     };
 
@@ -288,6 +388,7 @@ async fn connect_uds_tls(
     retry_strategy: impl Iterator<Item = Duration> + Clone,
     ssl_connector: SslConnector,
     sni: String,
+    options: TlsChannelOptions,
 ) -> Result<Channel> {
     // Normalize path to prevent redundant slashes and enable the fallback option
     // (Unix domain socket behavior). Example: "unix:///tmp/socket" or "unix:/tmp/socket"
@@ -304,6 +405,7 @@ async fn connect_uds_tls(
             let endpoint = create_uds_endpoint(
                 DEFAULT_MAX_HEADER_LIST_SIZE,
                 /*is_proxied_tunnel=*/ true,
+                options.http2_initial_max_send_streams,
             )?;
             // When the SNI is a standard domain or service name, set it as the HTTP/2 authority
             // (e.g. for application-level authorization or virtual host routing).

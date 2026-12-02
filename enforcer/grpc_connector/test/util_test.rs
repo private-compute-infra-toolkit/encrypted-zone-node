@@ -16,7 +16,8 @@
 
 use grpc_connector::GrpcChannelPool;
 use grpc_connector::{
-    connect_tls, connect_tls_from_env, get_grpc_timeout_or_log, try_parse_grpc_timeout,
+    connect_tls, connect_tls_from_env, connect_tls_from_env_with_options, get_grpc_timeout_or_log,
+    try_parse_grpc_timeout, TlsChannelOptions,
 };
 use grpc_connector_test_proto::enforcer::grpc_connector::test::{
     test_service_client::TestServiceClient,
@@ -30,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tempfile::tempdir;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::UnixListenerStream;
@@ -597,4 +598,119 @@ fn test_get_grpc_timeout_or_log() {
     );
     assert_eq!(get_grpc_timeout_or_log(&MetadataMap::new()), None);
     assert_eq!(get_grpc_timeout_or_log(&make_meta("grpc-timeout", "invalid")), None);
+}
+
+const HTTP2_CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const HTTP2_FRAME_HEADERS: u8 = 0x01;
+const HTTP2_FRAME_SETTINGS: u8 = 0x04;
+const HTTP2_EMPTY_SETTINGS_FRAME: [u8; 9] = [0, 0, 0, HTTP2_FRAME_SETTINGS, 0, 0, 0, 0, 0];
+
+async fn read_h2_frame_type<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<u8> {
+    let mut hdr = [0u8; 9];
+    stream.read_exact(&mut hdr).await?;
+    let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await?;
+    Ok(hdr[3])
+}
+
+async fn saw_headers_within<S: AsyncRead + Unpin>(stream: &mut S, dur: Duration) -> bool {
+    tokio::time::timeout(dur, async {
+        while read_h2_frame_type(stream).await.unwrap() != HTTP2_FRAME_HEADERS {}
+    })
+    .await
+    .is_ok()
+}
+
+async fn assert_http2_initial_max_send_streams_probe(
+    http2_initial_max_send_streams: Option<usize>,
+) {
+    let (acceptor, connector) = create_test_tls_acceptor_and_connector();
+    let temp_dir = tempdir().unwrap();
+    let uds_path = temp_dir.path().join("test-h2-settings.sock");
+    let uds = UnixListener::bind(&uds_path).unwrap();
+    let addr = format!("unix:{}", uds_path.to_str().unwrap());
+    let (call_started_tx, call_started_rx) = oneshot::channel::<()>();
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = uds.accept().await.unwrap();
+        let mut tls = tokio_boring::accept(&acceptor, stream).await.unwrap();
+        let mut preface = [0u8; HTTP2_CLIENT_PREFACE.len()];
+        tokio::time::timeout(Duration::from_secs(2), tls.read_exact(&mut preface))
+            .await
+            .expect("Timed out reading HTTP/2 client preface")
+            .unwrap();
+        assert_eq!(&preface, HTTP2_CLIENT_PREFACE);
+
+        // First frame after client preface must be client SETTINGS (RFC 9113 Section 3.4).
+        let first_type = tokio::time::timeout(Duration::from_secs(2), read_h2_frame_type(&mut tls))
+            .await
+            .expect("Timed out reading client SETTINGS frame")
+            .unwrap();
+        assert_eq!(first_type, HTTP2_FRAME_SETTINGS);
+
+        // Wait until the client submits its unary RPC before probing for pipelined HEADERS.
+        call_started_rx.await.unwrap();
+
+        let saw_before = saw_headers_within(&mut tls, Duration::from_millis(250)).await;
+        if http2_initial_max_send_streams == Some(0) {
+            assert!(!saw_before, "Expected HEADERS to wait for server SETTINGS");
+            tls.write_all(&HTTP2_EMPTY_SETTINGS_FRAME).await.unwrap();
+            tls.flush().await.unwrap();
+            assert!(
+                saw_headers_within(&mut tls, Duration::from_secs(2)).await,
+                "Expected HEADERS after server SETTINGS"
+            );
+        } else {
+            assert!(saw_before, "Expected HEADERS to be pipelined before server SETTINGS");
+        }
+    });
+
+    let channel = connect_tls_from_env_with_options(
+        &addr,
+        connector,
+        "localhost".to_string(),
+        TlsChannelOptions { http2_initial_max_send_streams },
+    )
+    .await
+    .expect("Failed to connect TLS UDS channel");
+
+    let mut client = TestServiceClient::new(channel);
+    let call_task = tokio::spawn(async move {
+        let _ = client.unary_call(TestRequest {}).await;
+    });
+    let _ = call_started_tx.send(());
+
+    server_task.await.unwrap();
+    call_task.abort();
+}
+
+#[tokio::test]
+async fn test_tls_http2_initial_max_send_streams_option() {
+    assert_http2_initial_max_send_streams_probe(None).await;
+    assert_http2_initial_max_send_streams_probe(Some(1)).await;
+    assert_http2_initial_max_send_streams_probe(Some(0)).await;
+
+    // Also verify pooled TLS channel creation with http2_initial_max_send_streams = Some(0).
+    let service = MockTestService::default();
+    let (acceptor, connector) = create_test_tls_acceptor_and_connector();
+    let (addr, shutdown_tx, _temp_dir) = setup_tls_uds_server(service.clone(), acceptor).await;
+    let pool = GrpcChannelPool::new_tls_from_env_with_options(
+        &addr,
+        connector,
+        "wait-settings-pool.example.com".to_string(),
+        TlsChannelOptions { http2_initial_max_send_streams: Some(0) },
+    )
+    .await
+    .unwrap();
+    let mut client = TestServiceClient::new(pool.next_channel());
+    tokio::time::timeout(Duration::from_secs(2), client.unary_call(TestRequest {}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        service.last_authority.lock().unwrap().as_deref(),
+        Some("wait-settings-pool.example.com")
+    );
+    let _ = shutdown_tx.send(());
 }

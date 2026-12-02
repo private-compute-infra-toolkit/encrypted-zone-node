@@ -1263,6 +1263,55 @@ async fn test_outbound_per_unary_tls_channel_enabled_vs_disabled() {
 }
 
 #[tokio::test]
+async fn test_outbound_http2_initial_max_send_streams_dedicated_and_pooled() {
+    let ctx = create_test_context().await;
+    let meta = ControlPlaneMetadata {
+        destination_operator_domain: ctx.client_manager.self_identity().operator_domain.clone(),
+        ..Default::default()
+    };
+    let make_req = |msg: &str| enforcer_proto::enforcer::v1::InvokeEzRequest {
+        control_plane_metadata: Some(meta.clone()),
+        isolate_request_payload: Some(EzHybridPayload {
+            delivery_method: Some(DeliveryMethod::InlineData(EzPayloadData {
+                datagrams: vec![msg.as_bytes().to_vec()],
+            })),
+        }),
+        ..Default::default()
+    };
+    let wait = Duration::from_secs(2);
+
+    for enable_dedicated_tls_channel in [true, false] {
+        let handler = OutboundEzToEzHandler::new(
+            ctx.server_address.clone(),
+            TestMetrics::default(),
+            Some(ctx.outbound_tls_config.clone()),
+            false,
+            enable_dedicated_tls_channel,
+            4 * 1024 * 1024,
+        )
+        .await
+        .unwrap()
+        .with_http2_initial_max_send_streams(Some(0));
+
+        let unary_res =
+            tokio::time::timeout(wait, handler.remote_invoke(make_req("wait-unary"), None))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(extract_first_datagram(unary_res), b"wait-unary");
+
+        let (req_tx, req_rx) = tokio::sync::mpsc::channel(4);
+        let mut res_rx = handler.remote_streaming_connect(Some(&meta), req_rx, None).await.unwrap();
+        req_tx.send(make_req("wait-stream")).await.unwrap();
+        let stream_res = tokio::time::timeout(wait, res_rx.recv()).await.unwrap().unwrap().unwrap();
+        assert_eq!(extract_first_datagram(stream_res), b"wait-stream");
+    }
+
+    let _ = ctx.mock_service_tx.send(());
+    ctx.server_task.abort();
+}
+
+#[tokio::test]
 async fn test_outbound_per_stream_tls_channel_reconnects_with_handshake() {
     let ctx = create_test_context().await;
     let counting_sock = ctx._dir.path().join("counting_stream.sock");

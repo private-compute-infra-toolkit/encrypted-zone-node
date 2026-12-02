@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [commit-and-tag-version](https://github.com/absolute-version/commit-and-tag-version) for commit guidelines.
 
+## 0.38.0 (2026-12-02)
+
+
+### mTLS
+
+* **mtls:** patch tonic 0.14.6 for ez_http2_initial_max_send_streams ([7b86565]( )), closes [grpc/grpc-rust#3079]( ) [grpc/grpc#44039]( )
+
 ## 0.37.0 (2026-12-01)
 
 

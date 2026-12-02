@@ -156,10 +156,19 @@ crate.spec(
     package = "tokio-stream",
     version = "0.1.15",
 )
+
+# Allow waiting for initial HTTP/2 SETTINGS before sending requests
+# (https://github.com/grpc/grpc/issues/44039).
+crate.annotation(
+    crate = "tonic",
+    patch_args = ["-p1"],
+    patches = ["@//third_party/rust/patches:tonic-initial-max-send-streams.patch"],
+    version = "0.14.6",
+)
 crate.spec(
     features = ["transport"],
     package = "tonic",
-    version = "0.14.2",
+    version = "=0.14.6",
 )
 crate.spec(
     package = "tonic-prost",

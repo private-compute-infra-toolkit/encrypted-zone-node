@@ -22,7 +22,7 @@ use enforcer_proto::enforcer::v1::{
 use ez_to_ez_service_proto::enforcer::v1::{
     ez_to_ez_api_client::EzToEzApiClient, EzCallRequest, EzCallResponse,
 };
-use grpc_connector::GrpcChannelPool;
+use grpc_connector::{GrpcChannelPool, TlsChannelOptions};
 use metrics::common::{MetricAttributes, ServiceMetrics};
 use metrics::observed_proxy_channel::ObservedSender;
 use outbound_ez_to_ez_client::OutboundEzToEzClient;
@@ -58,6 +58,9 @@ pub struct OutboundEzToEzHandler<MetricsImpl: ServiceMetrics> {
     expect_tls_config: bool,
     // Whether each unary and streaming TLS call creates a dedicated channel instead of pooling.
     enable_dedicated_tls_channel: bool,
+    // Optional initial maximum number of locally initiated HTTP/2 send streams allowed on
+    // outbound TLS channels before receiving the server's initial SETTINGS frame.
+    http2_initial_max_send_streams: Option<usize>,
     // Outbound TLS configuration, dynamically swappable once fetched.
     tls_config: Arc<ArcSwapOption<OutboundTlsConfig>>,
     // Map from unique SNI to TLS client channel pool.
@@ -87,9 +90,20 @@ impl<MetricsImpl: ServiceMetrics> OutboundEzToEzHandler<MetricsImpl> {
             max_decoding_message_size,
             expect_tls_config,
             enable_dedicated_tls_channel,
+            http2_initial_max_send_streams: None,
             tls_config: Arc::new(ArcSwapOption::new(tls_config.map(Arc::new))),
             tls_channel_pool: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    /// Configures the initial maximum number of locally initiated HTTP/2 send streams allowed on
+    /// outbound TLS channels before receiving the server's initial `SETTINGS` frame.
+    pub fn with_http2_initial_max_send_streams(
+        mut self,
+        http2_initial_max_send_streams: Option<usize>,
+    ) -> Self {
+        self.http2_initial_max_send_streams = http2_initial_max_send_streams;
+        self
     }
 
     async fn handle_outbound_requests(
@@ -135,13 +149,16 @@ impl<MetricsImpl: ServiceMetrics> OutboundEzToEzHandler<MetricsImpl> {
         ssl_connector: boring::ssl::SslConnector,
         sni: String,
     ) -> Result<Channel> {
-        let connect_future = grpc_connector::connect_tls(
+        let connect_future = grpc_connector::connect_tls_with_options(
             self.proxy_address.clone(),
             TLS_CHANNEL_CONNECT_RETRY_COUNT,
             TLS_CHANNEL_CONNECT_RETRY_SCALING,
             TLS_CHANNEL_CONNECT_RETRY_DELAY_MS,
             ssl_connector,
             sni.clone(),
+            TlsChannelOptions {
+                http2_initial_max_send_streams: self.http2_initial_max_send_streams,
+            },
         );
         match tokio::time::timeout(TLS_CHANNEL_CONNECT_TIMEOUT, connect_future).await {
             Ok(Ok(channel)) => Ok(channel),
@@ -212,6 +229,9 @@ impl<MetricsImpl: ServiceMetrics> OutboundEzToEzHandler<MetricsImpl> {
         let tls_config_clone = tls_config.clone();
         let sni_clone = sni.clone();
         let proxy_address = self.proxy_address.clone();
+        let tls_options = TlsChannelOptions {
+            http2_initial_max_send_streams: self.http2_initial_max_send_streams,
+        };
 
         // When OnceCell is empty, it'll execute the closure and store the result in the OnceCell.
         // Otherwise, it'll directly return the stored result.
@@ -219,10 +239,11 @@ impl<MetricsImpl: ServiceMetrics> OutboundEzToEzHandler<MetricsImpl> {
         let pool = cell
             .get_or_try_init(|| async move {
                 let connector = tls_config_clone.factory.create_connector().await?;
-                grpc_connector::GrpcChannelPool::new_tls_from_env(
+                grpc_connector::GrpcChannelPool::new_tls_from_env_with_options(
                     &proxy_address,
                     connector,
                     sni_clone,
+                    tls_options,
                 )
                 .await
             })

@@ -1,0 +1,69 @@
+diff -ruN a/src/transport/channel/endpoint.rs b/src/transport/channel/endpoint.rs
+--- a/src/transport/channel/endpoint.rs
++++ b/src/transport/channel/endpoint.rs
+@@ -52,6 +52,7 @@
+     pub(crate) http2_keep_alive_while_idle: Option<bool>,
+     pub(crate) http2_header_table_size: Option<u32>,
+     pub(crate) http2_max_header_list_size: Option<u32>,
++    pub(crate) http2_initial_max_send_streams: Option<usize>,
+     pub(crate) connect_timeout: Option<Duration>,
+     pub(crate) http2_adaptive_window: Option<bool>,
+     pub(crate) local_address: Option<IpAddr>,
+@@ -101,6 +102,7 @@
+             http2_keep_alive_while_idle: None,
+             http2_header_table_size: None,
+             http2_max_header_list_size: None,
++            http2_initial_max_send_streams: None,
+             connect_timeout: None,
+             http2_adaptive_window: None,
+             executor: SharedExec::tokio(),
+@@ -132,6 +134,7 @@
+             http2_keep_alive_while_idle: None,
+             http2_header_table_size: None,
+             http2_max_header_list_size: None,
++            http2_initial_max_send_streams: None,
+             connect_timeout: None,
+             http2_adaptive_window: None,
+             executor: SharedExec::tokio(),
+@@ -486,6 +489,27 @@
+             ..self
+         }
+     }
++
++    /// Sets the initial maximum number of locally initiated (send) streams
++    /// allowed before receiving the server's initial HTTP/2 `SETTINGS` frame.
++    ///
++    /// Once the server's initial `SETTINGS` frame arrives, this limit is
++    /// replaced by the server's advertised `SETTINGS_MAX_CONCURRENT_STREAMS`
++    /// (or unbounded if omitted).
++    ///
++    /// Set this to `0` to wait for the server's initial `SETTINGS` frame
++    /// before sending request `HEADERS` and `DATA` frames (avoiding
++    /// pre-`SETTINGS` pipelining at the cost of one RTT on connection setup).
++    ///
++    /// Passing `None` leaves the transport default unchanged. Uses `hyper`'s
++    /// default otherwise.
++    #[must_use]
++    pub fn http2_initial_max_send_streams(self, initial: impl Into<Option<usize>>) -> Self {
++        Endpoint {
++            http2_initial_max_send_streams: initial.into(),
++            ..self
++        }
++    }
+ 
+     /// Sets the maximum frame size to use for HTTP2.
+     ///
+diff -ruN a/src/transport/channel/service/connection.rs b/src/transport/channel/service/connection.rs
+--- a/src/transport/channel/service/connection.rs
++++ b/src/transport/channel/service/connection.rs
+@@ -63,6 +63,10 @@
+             settings.max_header_list_size(val);
+         }
+ 
++        if let Some(val) = endpoint.http2_initial_max_send_streams {
++            settings.initial_max_send_streams(val);
++        }
++
+         let stack = ServiceBuilder::new()
+             .layer_fn(|s| {
+                 let origin = endpoint.origin.as_ref().unwrap_or(endpoint.uri()).clone();
