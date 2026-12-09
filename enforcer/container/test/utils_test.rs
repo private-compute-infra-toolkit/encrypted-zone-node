@@ -14,16 +14,20 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod forked_child;
 mod llvm_profile;
 
 use nix::mount::{self, MsFlags};
 use nix::sched::{self, CloneFlags};
+use nix::sys::signal::{self, Signal};
 use nix::sys::wait::{waitpid, WaitStatus};
-use nix::unistd::{self, ForkResult};
+use nix::unistd::{self, ForkResult, Pid};
 use std::fs;
 use std::io::{pipe, Read, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
+
+const FORKED_CHILD_HANG_TIMEOUT_SECS: libc::c_uint = 5;
 
 #[test]
 fn unpack_file_system_extracts_valid_archive_and_rejects_invalid_inputs() {
@@ -87,6 +91,55 @@ fn create_mount_destinaton_creates_targets_and_rejects_symlinks_and_invalid_path
     assert!(utils::create_mount_destinaton(temp.path().to_path_buf(), "dir_link/escaped", true)
         .is_err());
     assert!(!outside_dir.path().join("escaped").exists());
+}
+
+#[test]
+fn move_mount_to_namespace_does_not_run_exit_time_cleanup_in_forked_child() {
+    for expect_ok in [false, true] {
+        let status = run_in_isolated_child_status(|stage| {
+            let (src, dst) = (stage.join("src"), stage.join("dst"));
+            fs::create_dir_all(&src).unwrap();
+            fs::create_dir_all(&dst).unwrap();
+            let (mut ready_rx, mut ready_tx) = pipe().unwrap();
+            let (mut go_rx, mut go_tx) = pipe().unwrap();
+
+            match unsafe { unistd::fork() }.expect("fork failed") {
+                ForkResult::Child => {
+                    drop((ready_rx, go_tx));
+                    enter_private_mount_ns();
+                    ready_tx.write_all(b"1").unwrap();
+                    drop(ready_tx);
+                    let mut done = [0u8; 1];
+                    let _ = go_rx.read_exact(&mut done);
+                    std::process::exit(0);
+                }
+                ForkResult::Parent { child } => {
+                    drop((ready_tx, go_rx));
+                    let mut r = [0u8; 1];
+                    ready_rx.read_exact(&mut r).unwrap();
+                    let user_ns = format!("/proc/{}/ns/user", child.as_raw());
+                    let mnt_ns = format!("/proc/{}/ns/mnt", child.as_raw());
+                    let dst_rel = dst.strip_prefix("/").unwrap().to_str().unwrap();
+                    let missing = stage.join("missing");
+                    let mount_src = if expect_ok { &src } else { &missing }.to_str().unwrap();
+
+                    forked_child::install_exit_deadlock_trigger();
+                    unsafe { libc::alarm(FORKED_CHILD_HANG_TIMEOUT_SECS) };
+                    let res = utils::move_mount_to_namespace(
+                        mount_src, dst_rel, &user_ns, &mnt_ns, false,
+                    );
+                    unsafe { libc::alarm(0) };
+
+                    assert_eq!(res.is_ok(), expect_ok, "unexpected mount result: {res:?}");
+                    go_tx.write_all(b"1").unwrap();
+                    drop(go_tx);
+                    assert_eq!(waitpid(child, None).unwrap(), WaitStatus::Exited(child, 0));
+                }
+            }
+        });
+
+        assert_eq!(status, WaitStatus::Exited(status.pid().unwrap(), 0));
+    }
 }
 
 #[test]
@@ -226,13 +279,24 @@ fn enter_private_mount_ns() {
 }
 
 fn run_in_isolated_child<F: FnOnce(&Path)>(body: F) {
+    let status = run_in_isolated_child_status(body);
+    assert_eq!(status, WaitStatus::Exited(status.pid().unwrap(), 0));
+}
+
+fn run_in_isolated_child_status<F: FnOnce(&Path)>(body: F) -> WaitStatus {
     llvm_profile::ensure_shared_profile_file();
     let arena = tempfile::tempdir().unwrap();
     match unsafe { unistd::fork() }.expect("fork failed") {
         ForkResult::Parent { child } => {
-            assert_eq!(waitpid(child, None).unwrap(), WaitStatus::Exited(child, 0));
+            let _ = unistd::setpgid(child, child);
+            let status = waitpid(child, None).expect("waitpid failed");
+            if matches!(status, WaitStatus::Signaled(..)) {
+                let _ = signal::kill(Pid::from_raw(-child.as_raw()), Signal::SIGKILL);
+            }
+            status
         }
         ForkResult::Child => {
+            let _ = unistd::setpgid(Pid::from_raw(0), Pid::from_raw(0));
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 enter_private_mount_ns();
                 mount::mount(

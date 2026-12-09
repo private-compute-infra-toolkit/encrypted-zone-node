@@ -21,7 +21,7 @@ use boring::ssl::{
     select_next_proto, AlpnError, SslAcceptor, SslConnector, SslMethod, SslVerifyMode,
 };
 use boring::x509::store::X509StoreBuilder;
-use boring::x509::{X509Req, X509};
+use boring::x509::{X509Ref, X509Req, X509};
 use ez_mtls_proto::enforcer::v1::ez_mtls_service_client::EzMtlsServiceClient;
 use ez_mtls_proto::enforcer::v1::{GetCertificateRequest, PolicyHint};
 use grpc_connector::GrpcChannelPool;
@@ -34,6 +34,12 @@ use std::sync::Arc;
 
 const HASH_VERSION: &str = "a";
 const ALPN_H2_WIRE: &[u8] = b"\x02h2";
+
+/// Sentinel SPIFFE URI required exclusively on peer leaves anchored at an unattested fallback root.
+pub const UNATTESTED_FALLBACK_SPIFFE_ID: &str = concat!(
+    "spiffe://untrusted-operator.untrusted-domain/operator/untrusted-operator/",
+    "role/publisher/untrusted/role/workload/untrusted-fallback"
+);
 
 pub use manifest_parser::v2::IsolateIdentity;
 
@@ -203,12 +209,17 @@ pub struct EzMtlsManager {
     // Vector of X509 certificates.
     // The leaf certificate is at index 0, followed by intermediate certificates.
     cert_chain: Vec<X509>,
-    // Trust anchors for certificate verification.
+    // Trust anchors for certificate verification (used for outbound connections).
     trust_anchors: Vec<X509>,
+    // Attested-only trust anchors for inbound connections (excludes unattested fallback roots).
+    inbound_trust_anchors: Vec<X509>,
     // The SPIFFE URI of this manager parsed from the leaf certificate.
     self_identity: SpiffeUri,
     // Allowlist of peer SPIFFE URIs permitted for mTLS communication.
     allowed_peer_identities: Arc<HashSet<SpiffeUri>>,
+    // SPKI DERs of unattested fallback trust anchors subject to the exclusive fallback SAN guard.
+    // Empty when this node itself holds a standalone fallback identity.
+    guarded_fallback_anchor_spkis: Arc<HashSet<Vec<u8>>>,
 }
 
 impl EzMtlsManager {
@@ -218,13 +229,30 @@ impl EzMtlsManager {
             Arc::new(Self::parse_allowed_peer_identities(&config.allowed_peer_identities)?);
         let (leaf_private_key, csr) = Self::load_keys(&config).await?;
         let (cert_chain, trust_anchors) = Self::fetch_certs(&config, &csr).await?;
-        let self_identity = Self::parse_spiffe_id(&cert_chain)?;
+        let leaf_cert = cert_chain.first().context("No leaf certificate found in chain")?;
+        let self_identity = Self::extract_spiffe_uri_from_cert(leaf_cert)
+            .context("Failed to extract SPIFFE ID from leaf certificate")?;
+        let (inbound_trust_anchors, guarded_fallback_anchor_spkis) =
+            if Self::has_exclusive_fallback_uri_san(leaf_cert) {
+                (Vec::new(), Arc::new(HashSet::new()))
+            } else {
+                let (attested_anchors, fallback_spkis) =
+                    Self::partition_trust_anchors(&cert_chain, &trust_anchors)?;
+                let inbound = if Self::has_fallback_uri_san(leaf_cert) {
+                    Vec::new()
+                } else {
+                    attested_anchors
+                };
+                (inbound, Arc::new(fallback_spkis))
+            };
         Ok(Self {
             leaf_private_key,
             cert_chain,
             trust_anchors,
+            inbound_trust_anchors,
             self_identity,
             allowed_peer_identities,
+            guarded_fallback_anchor_spkis,
         })
     }
 
@@ -376,16 +404,104 @@ impl EzMtlsManager {
         Ok((cert_chain, trust_anchors))
     }
 
-    /// Parses the SPIFFE ID from the leaf certificate.
-    fn parse_spiffe_id(cert_chain: &[X509]) -> Result<SpiffeUri> {
-        let leaf_cert = cert_chain.first().context("No leaf certificate found in chain")?;
-        let spiffe_identity = Self::extract_spiffe_uri_from_cert(leaf_cert)
-            .context("Failed to extract SPIFFE ID from leaf certificate")?;
-        Ok(spiffe_identity)
+    fn cert_spki_der(cert: &X509Ref) -> Result<Vec<u8>> {
+        cert.public_key()
+            .context("Failed to extract public key from certificate")?
+            .public_key_to_der()
+            .context("Failed to encode certificate public key to DER")
+    }
+
+    fn is_signed_by(cert: &X509Ref, signer: &X509Ref) -> bool {
+        signer.public_key().and_then(|pk| cert.verify(&pk)).unwrap_or(false)
+    }
+
+    fn has_fallback_uri_san(cert: &X509Ref) -> bool {
+        cert.subject_alt_names().is_some_and(|sans| {
+            sans.iter().any(|san| san.uri() == Some(UNATTESTED_FALLBACK_SPIFFE_ID))
+        })
+    }
+
+    fn has_exclusive_fallback_uri_san(cert: &X509Ref) -> bool {
+        let Some(sans) = cert.subject_alt_names() else {
+            return false;
+        };
+        sans.len() == 1
+            && sans.iter().next().and_then(|san| san.uri()) == Some(UNATTESTED_FALLBACK_SPIFFE_ID)
+    }
+
+    /// Partitions `trust_anchors` into `(attested_anchors, fallback_anchor_spkis)`.
+    /// Rotated roots are signed by the current root (so the cross-signature check excludes them),
+    /// whereas a fallback root only signs a bridge certificate sharing another anchor's SPKI.
+    fn partition_trust_anchors(
+        cert_chain: &[X509],
+        trust_anchors: &[X509],
+    ) -> Result<(Vec<X509>, HashSet<Vec<u8>>)> {
+        let anchor_spkis: Vec<Vec<u8>> =
+            trust_anchors.iter().map(|c| Self::cert_spki_der(c)).collect::<Result<_>>()?;
+        let extra_chain: Vec<(&X509, Vec<u8>)> = cert_chain
+            .iter()
+            .skip(1)
+            .map(|c| Ok((c, Self::cert_spki_der(c)?)))
+            .collect::<Result<_>>()?;
+
+        let is_fallback: Vec<bool> = trust_anchors
+            .iter()
+            .zip(&anchor_spkis)
+            .map(|(anchor, anchor_spki)| {
+                trust_anchors.iter().zip(&anchor_spkis).any(|(other, other_spki)| {
+                    anchor_spki != other_spki
+                        && !Self::is_signed_by(anchor, other)
+                        && !Self::is_signed_by(other, anchor)
+                        && extra_chain.iter().any(|(chain_cert, chain_spki)| {
+                            chain_spki == other_spki && Self::is_signed_by(chain_cert, anchor)
+                        })
+                })
+            })
+            .collect();
+
+        let mut attested = Vec::with_capacity(trust_anchors.len());
+        let mut fallback_spkis = HashSet::new();
+        for ((anchor, spki), fallback) in trust_anchors.iter().zip(anchor_spkis).zip(is_fallback) {
+            if fallback {
+                fallback_spkis.insert(spki);
+            } else {
+                attested.push(anchor.clone());
+            }
+        }
+        Ok((attested, fallback_spkis))
+    }
+
+    /// Rejects peer certificates terminating at a guarded fallback root unless their sole SAN is
+    /// `UNATTESTED_FALLBACK_SPIFFE_ID`. Fails closed if the verified chain or root SPKI is absent.
+    fn verify_fallback_root_san(
+        ctx: &boring::x509::X509StoreContextRef,
+        cert: &X509Ref,
+        guarded_fallback_anchor_spkis: &HashSet<Vec<u8>>,
+    ) -> Result<(), boring::x509::X509VerifyError> {
+        if guarded_fallback_anchor_spkis.is_empty() {
+            return Ok(());
+        }
+        let Some(root) = ctx.chain().and_then(|chain| chain.iter().next_back()) else {
+            log::warn!("Missing verified certificate chain while checking fallback trust anchor");
+            return Err(boring::x509::X509VerifyError::APPLICATION_VERIFICATION);
+        };
+        let Ok(root_spki) = Self::cert_spki_der(root) else {
+            log::warn!("Failed to extract verified root SPKI while checking fallback trust anchor");
+            return Err(boring::x509::X509VerifyError::APPLICATION_VERIFICATION);
+        };
+        if guarded_fallback_anchor_spkis.contains(&root_spki)
+            && !Self::has_exclusive_fallback_uri_san(cert)
+        {
+            log::warn!(
+                "Peer certificate anchored at unattested fallback root must carry exclusively the designated fallback URI SAN"
+            );
+            return Err(boring::x509::X509VerifyError::APPLICATION_VERIFICATION);
+        }
+        Ok(())
     }
 
     /// Helper function to extract exactly one SPIFFE URI from a certificate.
-    fn extract_spiffe_uri_from_cert(cert: &boring::x509::X509Ref) -> anyhow::Result<SpiffeUri> {
+    fn extract_spiffe_uri_from_cert(cert: &X509Ref) -> anyhow::Result<SpiffeUri> {
         let sans = cert
             .subject_alt_names()
             .ok_or_else(|| anyhow::anyhow!("Failed to extract SAN extensions from certificate"))?;
@@ -439,6 +555,7 @@ impl EzMtlsManager {
         let self_identity = self.self_identity.clone();
         // BoringSSL's set_verify_callback requires a 'static closure, so share via Arc.
         let allowed_peer_identities = Arc::clone(&self.allowed_peer_identities);
+        let guarded_fallback_anchor_spkis = Arc::clone(&self.guarded_fallback_anchor_spkis);
         move |ok: bool, ctx: &mut boring::x509::X509StoreContextRef| -> bool {
             if !ok {
                 return false; // Trust chain or signature failed
@@ -449,28 +566,34 @@ impl EzMtlsManager {
                 return true;
             }
 
-            if let Some(cert) = ctx.current_cert() {
-                if let Err(e) = Self::verify_certificate_spiffe_identity(
-                    cert,
-                    &self_identity,
-                    &allowed_peer_identities,
-                ) {
-                    ctx.set_error(Err(e));
-                    return false;
+            let verify_result = match ctx.current_cert() {
+                Some(cert) => {
+                    Self::verify_fallback_root_san(ctx, cert, &guarded_fallback_anchor_spkis)
+                        .and_then(|()| {
+                            Self::verify_certificate_spiffe_identity(
+                                cert,
+                                &self_identity,
+                                &allowed_peer_identities,
+                            )
+                        })
                 }
-                return true;
+                None => {
+                    log::warn!("Failed to get current certificate from context.");
+                    Err(boring::x509::X509VerifyError::APPLICATION_VERIFICATION)
+                }
+            };
+            if let Err(e) = verify_result {
+                ctx.set_error(Err(e));
+                return false;
             }
-
-            log::warn!("Failed to get current certificate from context.");
-            ctx.set_error(Err(boring::x509::X509VerifyError::APPLICATION_VERIFICATION));
-            false
+            true
         }
     }
 
-    /// Helper function to build the X509 store from trust anchors.
-    fn build_x509_store(&self) -> Result<boring::x509::store::X509Store> {
+    /// Helper function to build an X509 store from the given trust anchors.
+    fn build_x509_store(trust_anchors: &[X509]) -> Result<boring::x509::store::X509Store> {
         let mut store = X509StoreBuilder::new()?;
-        for ca_cert in &self.trust_anchors {
+        for ca_cert in trust_anchors {
             store.add_cert(ca_cert.clone())?;
         }
         Ok(store.build())
@@ -489,7 +612,7 @@ impl EzMtlsManager {
             acceptor.add_extra_chain_cert(cert.clone())?;
         }
 
-        let store = self.build_x509_store()?;
+        let store = Self::build_x509_store(&self.inbound_trust_anchors)?;
         acceptor.set_verify_cert_store(store)?;
 
         let verify_mode = SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT;
@@ -514,7 +637,7 @@ impl EzMtlsManager {
             connector.add_extra_chain_cert(cert.clone())?;
         }
 
-        let store = self.build_x509_store()?;
+        let store = Self::build_x509_store(&self.trust_anchors)?;
         connector.set_verify_cert_store(store)?;
 
         // Same verification as acceptor but without fail_if_no_peer_cert (the server provides it).

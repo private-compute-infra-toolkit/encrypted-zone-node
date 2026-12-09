@@ -22,7 +22,6 @@ rust_library(
         "@crates//:anyhow",
         "@crates//:interfaces",
         "@crates//:libc",
-        "@crates//:log",
         "@crates//:tar",
         "@crates//:tempfile",
     ],
@@ -72,6 +71,7 @@ rust_test(
     name = "utils_test",
     size = "small",
     srcs = [
+        "test/forked_child.rs",
         "test/llvm_profile.rs",
         "test/utils_test.rs",
     ],
@@ -111,6 +111,7 @@ rust_test(
     size = "small",
     srcs = [
         "test/container_custom_test.rs",
+        "test/forked_child.rs",
         "test/llvm_profile.rs",
     ],
     data = ["//enforcer/container/test_data:test_bundle"],

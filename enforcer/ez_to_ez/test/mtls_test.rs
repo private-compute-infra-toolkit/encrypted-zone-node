@@ -29,6 +29,7 @@ use manifest_parser::v1::parse_manifest;
 use metrics_test_utils::TestMetrics;
 use mtls::mtls::{
     extract_sni_params, sni, EzMtlsManager, EzMtlsManagerConfig, IsolateIdentity, SpiffeUri,
+    UNATTESTED_FALLBACK_SPIFFE_ID,
 };
 use outbound_ez_to_ez_client::OutboundEzToEzClient;
 use outbound_ez_to_ez_handler::{
@@ -41,9 +42,9 @@ use payload_proto::enforcer::v1::{
 use prost::Message;
 use setup_isolate_client::SetupIsolateClient;
 use setup_isolate_proto::enforcer::v2::{FetchTlsCertificateRequest, FetchTlsCertificateResponse};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Notify};
 use tokio_stream::wrappers::{TcpListenerStream, UnixListenerStream};
@@ -1503,6 +1504,348 @@ async fn test_tls_acceptor_connector_deep_cert_chain() {
     let _ = tx.send(());
 }
 
+#[tokio::test]
+async fn test_fallback_root_san_guard_rejects_spoofed_and_extra_san_peers() {
+    let attested_ca = TestCa::new_root("attested-root");
+    let fallback_ca = TestCa::new_root("fallback-root");
+    let forged_sub_ca = fallback_ca.issue_sub_ca("forged-sub-ca");
+    let bridge = fallback_ca.cross_sign(&attested_ca);
+    let client_id = "spiffe://trust.example/operator/op-a/publisher/pub-a/workload/client";
+    let peer_id = "spiffe://trust.example/operator/op-b/publisher/pub-b/workload/peer";
+
+    let client_with_allowlist = build_manager_with_signed_leaf(
+        &attested_ca,
+        client_id,
+        &[],
+        vec![bridge.clone()],
+        vec![attested_ca.cert.clone(), fallback_ca.cert.clone()],
+        Some(vec![peer_id.to_string()]),
+    )
+    .await;
+    let client_open_allowlist = build_manager_with_signed_leaf(
+        &attested_ca,
+        client_id,
+        &[],
+        vec![bridge],
+        vec![attested_ca.cert.clone(), fallback_ca.cert.clone()],
+        None,
+    )
+    .await;
+
+    let cases = [
+        (&client_with_allowlist, &fallback_ca, Some(peer_id), &[][..], vec![]),
+        (&client_open_allowlist, &fallback_ca, Some(client_id), &[][..], vec![]),
+        (&client_open_allowlist, &fallback_ca, None, &[][..], vec![]),
+        (
+            &client_open_allowlist,
+            &fallback_ca,
+            Some(UNATTESTED_FALLBACK_SPIFFE_ID),
+            &["extra.example"][..],
+            vec![],
+        ),
+        (
+            &client_open_allowlist,
+            &forged_sub_ca,
+            Some(peer_id),
+            &[][..],
+            vec![forged_sub_ca.cert.clone()],
+        ),
+        (
+            &client_with_allowlist,
+            &fallback_ca,
+            Some(UNATTESTED_FALLBACK_SPIFFE_ID),
+            &[][..],
+            vec![],
+        ),
+    ];
+    for (client, issuer, spiffe_uri, dns_sans, extra_chain) in cases {
+        let server_acceptor = build_raw_server_acceptor(
+            issuer,
+            spiffe_uri,
+            dns_sans,
+            &extra_chain,
+            &fallback_ca.cert,
+        );
+        let (_, client_res) = run_mtls_handshake_with_acceptor(&server_acceptor, client).await;
+        assert_verify_error(client_res, boring::x509::X509VerifyError::APPLICATION_VERIFICATION);
+    }
+}
+
+#[tokio::test]
+async fn test_inbound_acceptor_omits_fallback_trust_anchors() {
+    let attested_ca = TestCa::new_root("attested-root");
+    let fallback_ca = TestCa::new_root("fallback-root");
+    let forged_sub_ca = fallback_ca.issue_sub_ca("forged-sub-ca");
+    let bridge = fallback_ca.cross_sign(&attested_ca);
+    let server_id = "spiffe://trust.example/operator/op-a/publisher/pub-a/workload/server";
+    let peer_id = "spiffe://trust.example/operator/op-b/publisher/pub-b/workload/peer";
+
+    let attested_open = build_manager_with_signed_leaf(
+        &attested_ca,
+        server_id,
+        &[],
+        vec![bridge.clone()],
+        vec![attested_ca.cert.clone(), fallback_ca.cert.clone()],
+        None,
+    )
+    .await;
+    let attested_allowing_sentinel = build_manager_with_signed_leaf(
+        &attested_ca,
+        server_id,
+        &[],
+        vec![bridge.clone()],
+        vec![attested_ca.cert.clone(), fallback_ca.cert.clone()],
+        Some(vec![UNATTESTED_FALLBACK_SPIFFE_ID.to_string()]),
+    )
+    .await;
+    let standalone_fallback_server = build_manager_with_signed_leaf(
+        &fallback_ca,
+        UNATTESTED_FALLBACK_SPIFFE_ID,
+        &[],
+        vec![],
+        vec![fallback_ca.cert.clone()],
+        None,
+    )
+    .await;
+    let standalone_fallback_extra_san_server = build_manager_with_signed_leaf(
+        &fallback_ca,
+        UNATTESTED_FALLBACK_SPIFFE_ID,
+        &["extra.example"],
+        vec![],
+        vec![fallback_ca.cert.clone()],
+        None,
+    )
+    .await;
+
+    let sentinel_client = build_manager_with_signed_leaf(
+        &fallback_ca,
+        UNATTESTED_FALLBACK_SPIFFE_ID,
+        &[],
+        vec![],
+        vec![fallback_ca.cert.clone()],
+        None,
+    )
+    .await;
+    let spoofed_peer_client = build_manager_with_signed_leaf(
+        &fallback_ca,
+        peer_id,
+        &[],
+        vec![],
+        vec![fallback_ca.cert.clone()],
+        None,
+    )
+    .await;
+    let forged_intermediate_client = build_manager_with_signed_leaf(
+        &forged_sub_ca,
+        peer_id,
+        &[],
+        vec![forged_sub_ca.cert.clone()],
+        vec![fallback_ca.cert.clone()],
+        None,
+    )
+    .await;
+    let attested_bridged_client = build_manager_with_signed_leaf(
+        &attested_ca,
+        peer_id,
+        &[],
+        vec![bridge],
+        vec![attested_ca.cert.clone(), fallback_ca.cert.clone()],
+        None,
+    )
+    .await;
+
+    let unknown_issuer = boring::x509::X509VerifyError::UNABLE_TO_GET_ISSUER_CERT_LOCALLY;
+    for (server, client) in [
+        (&attested_open, &sentinel_client),
+        (&attested_open, &spoofed_peer_client),
+        (&attested_open, &forged_intermediate_client),
+        (&attested_allowing_sentinel, &sentinel_client),
+        (&standalone_fallback_server, &sentinel_client),
+        (&standalone_fallback_server, &attested_bridged_client),
+        (&standalone_fallback_extra_san_server, &sentinel_client),
+    ] {
+        let (server_res, _) = run_mtls_handshake(server, client).await;
+        assert_verify_error(server_res, unknown_issuer);
+    }
+}
+
+#[tokio::test]
+async fn test_fallback_root_san_guard_allows_attested_bridged_and_fallback_peers() {
+    let attested_ca = TestCa::new_root("attested-root");
+    let fallback_ca = TestCa::new_root("fallback-root");
+    let bridge = fallback_ca.cross_sign(&attested_ca);
+    let server_id = "spiffe://trust.example/operator/op-a/publisher/pub-a/workload/server";
+    let peer_id = "spiffe://trust.example/operator/op-b/publisher/pub-b/workload/peer";
+
+    let attested_server = build_manager_with_signed_leaf(
+        &attested_ca,
+        server_id,
+        &[],
+        vec![bridge.clone()],
+        vec![attested_ca.cert.clone(), fallback_ca.cert.clone()],
+        Some(vec![peer_id.to_string()]),
+    )
+    .await;
+    let attested_client_direct = build_manager_with_signed_leaf(
+        &attested_ca,
+        peer_id,
+        &[],
+        vec![],
+        vec![attested_ca.cert.clone()],
+        Some(vec![server_id.to_string()]),
+    )
+    .await;
+    let attested_client_bridged = build_manager_with_signed_leaf(
+        &attested_ca,
+        peer_id,
+        &[],
+        vec![bridge.clone()],
+        vec![attested_ca.cert.clone(), fallback_ca.cert.clone()],
+        Some(vec![server_id.to_string()]),
+    )
+    .await;
+
+    let (server_res, client_res) =
+        run_mtls_handshake(&attested_server, &attested_client_direct).await;
+    assert_eq!(server_res.unwrap().ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+    assert_eq!(client_res.unwrap().ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+
+    let (server_res, client_res) =
+        run_mtls_handshake(&attested_server, &attested_client_bridged).await;
+    assert_eq!(server_res.unwrap().ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+    assert_eq!(client_res.unwrap().ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+
+    // Outbound attested client with empty allowlist still connects to an external fallback server.
+    let attested_open = build_manager_with_signed_leaf(
+        &attested_ca,
+        server_id,
+        &[],
+        vec![bridge.clone()],
+        vec![attested_ca.cert.clone(), fallback_ca.cert.clone()],
+        None,
+    )
+    .await;
+    let external_fallback_server = build_raw_server_acceptor(
+        &fallback_ca,
+        Some(UNATTESTED_FALLBACK_SPIFFE_ID),
+        &[],
+        &[],
+        &fallback_ca.cert,
+    );
+    let (server_res, client_res) =
+        run_mtls_handshake_with_acceptor(&external_fallback_server, &attested_open).await;
+    assert_eq!(server_res.unwrap().ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+    assert_eq!(client_res.unwrap().ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+
+    // Outbound standalone fallback client skips the guard to verify an attested bridged server.
+    let standalone_fallback_client = build_manager_with_signed_leaf(
+        &fallback_ca,
+        UNATTESTED_FALLBACK_SPIFFE_ID,
+        &[],
+        vec![],
+        vec![fallback_ca.cert.clone()],
+        Some(vec![server_id.to_string()]),
+    )
+    .await;
+    let external_attested_bridged_server = build_raw_server_acceptor(
+        &attested_ca,
+        Some(server_id),
+        &[],
+        std::slice::from_ref(&bridge),
+        &fallback_ca.cert,
+    );
+    let (server_res, client_res) = run_mtls_handshake_with_acceptor(
+        &external_attested_bridged_server,
+        &standalone_fallback_client,
+    )
+    .await;
+    assert_eq!(server_res.unwrap().ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+    assert_eq!(client_res.unwrap().ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+}
+
+#[tokio::test]
+async fn test_fallback_anchor_classification_preserves_rotated_roots() {
+    let curr_ca = TestCa::new_root("current-root");
+    let prev_ca = TestCa::new_root("previous-root");
+    let fallback_ca = TestCa::new_root("fallback-root");
+    let c2p = curr_ca.cross_sign(&prev_ca);
+    let p2c = prev_ca.cross_sign(&curr_ca);
+    let bridge = fallback_ca.cross_sign(&curr_ca);
+    let server_id = "spiffe://trust.example/operator/op-a/publisher/pub-a/workload/server";
+    let peer_id = "spiffe://trust.example/operator/op-b/publisher/pub-b/workload/peer";
+
+    let anchors = vec![curr_ca.cert.clone(), c2p.clone(), fallback_ca.cert.clone()];
+    // Standard rotation (`!used_c2p`): `p2c` and `bridge` both sit in `cert_chain`.
+    let server_with_p2c = build_manager_with_signed_leaf(
+        &curr_ca,
+        server_id,
+        &[],
+        vec![p2c, bridge.clone()],
+        anchors.clone(),
+        Some(vec![peer_id.to_string()]),
+    )
+    .await;
+    // Rotation using `c2p` in the chain (`used_c2p`): `c2p` is signed by `curr_ca`.
+    let server_with_c2p = build_manager_with_signed_leaf(
+        &prev_ca,
+        server_id,
+        &[],
+        vec![c2p, bridge],
+        anchors,
+        Some(vec![peer_id.to_string()]),
+    )
+    .await;
+
+    let prev_client = build_manager_with_signed_leaf(
+        &prev_ca,
+        peer_id,
+        &[],
+        vec![],
+        vec![curr_ca.cert.clone()],
+        Some(vec![server_id.to_string()]),
+    )
+    .await;
+    let curr_client = build_manager_with_signed_leaf(
+        &curr_ca,
+        peer_id,
+        &[],
+        vec![],
+        vec![curr_ca.cert.clone()],
+        Some(vec![server_id.to_string()]),
+    )
+    .await;
+    let spoofed_client = build_manager_with_signed_leaf(
+        &fallback_ca,
+        peer_id,
+        &[],
+        vec![],
+        vec![curr_ca.cert.clone(), fallback_ca.cert.clone()],
+        None,
+    )
+    .await;
+    let spoofed_server =
+        build_raw_server_acceptor(&fallback_ca, Some(peer_id), &[], &[], &curr_ca.cert);
+
+    for node in [&server_with_p2c, &server_with_c2p] {
+        let (server_res, client_res) = run_mtls_handshake(node, &prev_client).await;
+        assert_eq!(server_res.unwrap().ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+        assert_eq!(client_res.unwrap().ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+
+        let (server_res, client_res) = run_mtls_handshake(node, &curr_client).await;
+        assert_eq!(server_res.unwrap().ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+        assert_eq!(client_res.unwrap().ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+
+        let (server_res, _) = run_mtls_handshake(node, &spoofed_client).await;
+        assert_verify_error(
+            server_res,
+            boring::x509::X509VerifyError::UNABLE_TO_GET_ISSUER_CERT_LOCALLY,
+        );
+
+        let (_, client_res) = run_mtls_handshake_with_acceptor(&spoofed_server, node).await;
+        assert_verify_error(client_res, boring::x509::X509VerifyError::APPLICATION_VERIFICATION);
+    }
+}
+
 fn extract_first_datagram(res: enforcer_proto::enforcer::v1::InvokeEzResponse) -> Vec<u8> {
     match res.ez_response_payload.unwrap().delivery_method.unwrap() {
         DeliveryMethod::InlineData(inline) => inline.datagrams[0].clone(),
@@ -1640,6 +1983,284 @@ fn start_counting_tls_uds_server(
             .unwrap();
     });
     CountingTlsServer { addr, tls_handshakes, active_connections, conn_changed, task }
+}
+
+#[derive(Clone)]
+struct TestCa {
+    cert: boring::x509::X509,
+    key: boring::pkey::PKey<boring::pkey::Private>,
+}
+
+impl TestCa {
+    fn new_root(cn: &str) -> Self {
+        let key = generate_test_ec_key();
+        let name = build_x509_cn(cn);
+        let cert = build_test_cert(&name, &key, &name, &key, true, None, &[]);
+        Self { cert, key }
+    }
+
+    fn issue_sub_ca(&self, cn: &str) -> Self {
+        let key = generate_test_ec_key();
+        let name = build_x509_cn(cn);
+        let cert =
+            build_test_cert(&name, &key, self.cert.subject_name(), &self.key, true, None, &[]);
+        Self { cert, key }
+    }
+
+    fn cross_sign(&self, target: &TestCa) -> boring::x509::X509 {
+        build_test_cert(
+            target.cert.subject_name(),
+            &target.key,
+            self.cert.subject_name(),
+            &self.key,
+            true,
+            None,
+            &[],
+        )
+    }
+
+    fn sign_leaf(
+        &self,
+        pubkey: &boring::pkey::PKeyRef<boring::pkey::Public>,
+        spiffe_uri: Option<&str>,
+        dns_sans: &[&str],
+    ) -> boring::x509::X509 {
+        let name = build_x509_cn("leaf");
+        build_test_cert_for_pubkey(
+            &name,
+            pubkey,
+            self.cert.subject_name(),
+            &self.key,
+            false,
+            spiffe_uri,
+            dns_sans,
+        )
+    }
+}
+
+fn next_test_serial() -> boring::asn1::Asn1Integer {
+    static NEXT_SERIAL: AtomicU32 = AtomicU32::new(100);
+    let bn = boring::bn::BigNum::from_u32(NEXT_SERIAL.fetch_add(1, Ordering::Relaxed)).unwrap();
+    bn.to_asn1_integer().unwrap()
+}
+
+fn generate_test_ec_key() -> boring::pkey::PKey<boring::pkey::Private> {
+    let group = boring::ec::EcGroup::from_curve_name(boring::nid::Nid::X9_62_PRIME256V1).unwrap();
+    let ec_key = boring::ec::EcKey::generate(&group).unwrap();
+    boring::pkey::PKey::from_ec_key(ec_key).unwrap()
+}
+
+fn build_x509_cn(cn: &str) -> boring::x509::X509Name {
+    let mut name = boring::x509::X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", cn).unwrap();
+    name.build()
+}
+
+fn build_test_cert(
+    subject: &boring::x509::X509NameRef,
+    subject_key: &boring::pkey::PKey<boring::pkey::Private>,
+    issuer: &boring::x509::X509NameRef,
+    issuer_key: &boring::pkey::PKey<boring::pkey::Private>,
+    is_ca: bool,
+    spiffe_uri: Option<&str>,
+    dns_sans: &[&str],
+) -> boring::x509::X509 {
+    let pub_der = subject_key.public_key_to_der().unwrap();
+    let pubkey = boring::pkey::PKey::public_key_from_der(&pub_der).unwrap();
+    build_test_cert_for_pubkey(subject, &pubkey, issuer, issuer_key, is_ca, spiffe_uri, dns_sans)
+}
+
+fn build_test_cert_for_pubkey(
+    subject: &boring::x509::X509NameRef,
+    pubkey: &boring::pkey::PKeyRef<boring::pkey::Public>,
+    issuer: &boring::x509::X509NameRef,
+    issuer_key: &boring::pkey::PKey<boring::pkey::Private>,
+    is_ca: bool,
+    spiffe_uri: Option<&str>,
+    dns_sans: &[&str],
+) -> boring::x509::X509 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let not_before = boring::asn1::Asn1Time::from_unix(now - 3600).unwrap();
+    let not_after = boring::asn1::Asn1Time::from_unix(now + 86_400).unwrap();
+    let mut builder = boring::x509::X509::builder().unwrap();
+    builder.set_version(2).unwrap();
+    builder.set_serial_number(&next_test_serial()).unwrap();
+    builder.set_subject_name(subject).unwrap();
+    builder.set_issuer_name(issuer).unwrap();
+    builder.set_pubkey(pubkey).unwrap();
+    builder.set_not_before(&not_before).unwrap();
+    builder.set_not_after(&not_after).unwrap();
+    let bc = if is_ca {
+        boring::x509::extension::BasicConstraints::new().critical().ca().build().unwrap()
+    } else {
+        boring::x509::extension::BasicConstraints::new().build().unwrap()
+    };
+    builder.append_extension(&bc).unwrap();
+    if spiffe_uri.is_some() || !dns_sans.is_empty() {
+        let mut san = boring::x509::extension::SubjectAlternativeName::new();
+        if let Some(uri) = spiffe_uri {
+            san.uri(uri);
+        }
+        for dns in dns_sans {
+            san.dns(dns);
+        }
+        let ext = san.build(&builder.x509v3_context(None, None)).unwrap();
+        builder.append_extension(&ext).unwrap();
+    }
+    builder.sign(issuer_key, boring::hash::MessageDigest::sha256()).unwrap();
+    builder.build()
+}
+
+#[derive(Clone)]
+struct SigningSetupJunction {
+    issuer: TestCa,
+    spiffe_uri: String,
+    dns_sans: Vec<String>,
+    extra_chain: Vec<boring::x509::X509>,
+    trust_anchors: Vec<boring::x509::X509>,
+}
+
+#[tonic::async_trait]
+impl Junction for SigningSetupJunction {
+    async fn invoke_isolate(
+        &self,
+        _client_isolate_id_option: Option<IsolateId>,
+        invoke_isolate_request: InvokeIsolateRequest,
+        _is_from_public_api: bool,
+        _deadline: Option<Instant>,
+    ) -> Result<InvokeIsolateResponse, EzError> {
+        let payload = invoke_isolate_request.isolate_input.unwrap().delivery_method.unwrap();
+        let req_bytes = match payload {
+            DeliveryMethod::InlineData(data) => data.datagrams[0].clone(),
+            _ => panic!("Expected InlineData delivery method"),
+        };
+        let parsed = FetchTlsCertificateRequest::decode(req_bytes.as_slice()).unwrap();
+        let csr =
+            boring::x509::X509Req::from_der(&parsed.signed_certificate_signing_request).unwrap();
+        let pubkey = csr.public_key().unwrap();
+        let dns_refs: Vec<&str> = self.dns_sans.iter().map(String::as_str).collect();
+        let leaf = self.issuer.sign_leaf(&pubkey, Some(&self.spiffe_uri), &dns_refs);
+        let certificate_chain = std::iter::once(leaf)
+            .chain(self.extra_chain.iter().cloned())
+            .map(|c| c.to_der().unwrap())
+            .collect();
+        let trust_anchors = self.trust_anchors.iter().map(|c| c.to_der().unwrap()).collect();
+        let res = FetchTlsCertificateResponse { certificate_chain, trust_anchors };
+        Ok(create_valid_invoke_response(res.encode_to_vec()))
+    }
+
+    async fn stream_invoke_isolate(
+        &self,
+        _client_isolate_id_option: Option<IsolateId>,
+        _is_from_public_api: bool,
+        _timeout: Option<Duration>,
+    ) -> junction_trait::JunctionChannels {
+        unimplemented!()
+    }
+
+    async fn connect_isolate(
+        &self,
+        _isolate_id: IsolateId,
+        _isolate_address: String,
+    ) -> anyhow::Result<()> {
+        unimplemented!()
+    }
+}
+
+async fn build_manager_with_signed_leaf(
+    issuer: &TestCa,
+    spiffe_uri: &str,
+    dns_sans: &[&str],
+    extra_chain: Vec<boring::x509::X509>,
+    trust_anchors: Vec<boring::x509::X509>,
+    allowed_peer_identities: Option<Vec<String>>,
+) -> EzMtlsManager {
+    let junction = SigningSetupJunction {
+        issuer: issuer.clone(),
+        spiffe_uri: spiffe_uri.to_string(),
+        dns_sans: dns_sans.iter().map(|s| (*s).to_string()).collect(),
+        extra_chain,
+        trust_anchors,
+    };
+    let setup_client = SetupIsolateClient::new(
+        Box::new(junction),
+        "test-publisher".to_string(),
+        "setup-isolate".to_string(),
+        "SetupService".to_string(),
+    );
+    let config = EzMtlsManagerConfig::new_with_setup_isolate(setup_client, allowed_peer_identities);
+    EzMtlsManager::build(config).await.unwrap()
+}
+
+type HandshakeResult = Result<
+    tokio_boring::SslStream<tokio::io::DuplexStream>,
+    tokio_boring::HandshakeError<tokio::io::DuplexStream>,
+>;
+
+fn build_raw_server_acceptor(
+    issuer: &TestCa,
+    spiffe_uri: Option<&str>,
+    dns_sans: &[&str],
+    extra_chain: &[boring::x509::X509],
+    client_trust_anchor: &boring::x509::X509,
+) -> boring::ssl::SslAcceptor {
+    const H2_WIRE: &[u8] = b"\x02h2";
+    let leaf_key = generate_test_ec_key();
+    let pub_der = leaf_key.public_key_to_der().unwrap();
+    let pubkey = boring::pkey::PKey::public_key_from_der(&pub_der).unwrap();
+    let leaf = issuer.sign_leaf(&pubkey, spiffe_uri, dns_sans);
+    let mut acceptor =
+        boring::ssl::SslAcceptor::mozilla_intermediate_v5(boring::ssl::SslMethod::tls()).unwrap();
+    acceptor.set_private_key(&leaf_key).unwrap();
+    acceptor.set_certificate(&leaf).unwrap();
+    for cert in extra_chain {
+        acceptor.add_extra_chain_cert(cert.clone()).unwrap();
+    }
+    let mut store = boring::x509::store::X509StoreBuilder::new().unwrap();
+    store.add_cert(client_trust_anchor.clone()).unwrap();
+    acceptor.set_verify_cert_store(store.build()).unwrap();
+    acceptor.set_verify(
+        boring::ssl::SslVerifyMode::PEER | boring::ssl::SslVerifyMode::FAIL_IF_NO_PEER_CERT,
+    );
+    acceptor.set_alpn_protos(H2_WIRE).unwrap();
+    acceptor.set_alpn_select_callback(|_ssl, client_protos| {
+        boring::ssl::select_next_proto(H2_WIRE, client_protos).ok_or(boring::ssl::AlpnError::NOACK)
+    });
+    acceptor.build()
+}
+
+async fn run_mtls_handshake(
+    server: &EzMtlsManager,
+    client: &EzMtlsManager,
+) -> (HandshakeResult, HandshakeResult) {
+    let acceptor = server.create_tls_acceptor().await.unwrap();
+    run_mtls_handshake_with_acceptor(&acceptor, client).await
+}
+
+async fn run_mtls_handshake_with_acceptor(
+    acceptor: &boring::ssl::SslAcceptor,
+    client: &EzMtlsManager,
+) -> (HandshakeResult, HandshakeResult) {
+    let connector = client.get_connector_factory().create_connector().await.unwrap();
+    let (client_stream, server_stream) = tokio::io::duplex(16 * 1024);
+    tokio::join!(
+        tokio_boring::accept(acceptor, server_stream),
+        tokio_boring::connect(
+            connector.configure().unwrap().verify_hostname(false),
+            "localhost",
+            client_stream,
+        ),
+    )
+}
+
+fn assert_verify_error(res: HandshakeResult, expected: boring::x509::X509VerifyError) {
+    let err = res.expect_err("Expected TLS handshake verification to fail");
+    assert!(
+        format!("{err:?}").contains("CERTIFICATE_VERIFY_FAILED"),
+        "Expected CERTIFICATE_VERIFY_FAILED, got: {err:?}"
+    );
+    let ssl = err.ssl().expect("Expected SSL handle on handshake error");
+    assert_eq!(ssl.verify_result(), Err(expected));
 }
 
 // Leaf (testdata/leaf.csr) + 3 intermediate CAs (int-3 -> int-2 -> int-1) signed by testdata/root.key.

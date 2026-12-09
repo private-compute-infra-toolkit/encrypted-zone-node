@@ -21,6 +21,12 @@ unsafe extern "C" fn execve(
     argv: *const *const libc::c_char,
     envp: *const *const libc::c_char,
 ) -> libc::c_int {
+    flush_coverage_counters();
+    libc::syscall(libc::SYS_execve, path, argv, envp) as libc::c_int
+}
+
+/// Writes the LLVM coverage counters to the profile file and resets them, if coverage is enabled.
+unsafe fn flush_coverage_counters() {
     let (write_file_addr, reset_counters_addr): (usize, usize);
     #[cfg(target_arch = "x86_64")]
     std::arch::asm!(
@@ -53,7 +59,14 @@ unsafe extern "C" fn execve(
             reset_counters();
         }
     }
-    libc::syscall(libc::SYS_execve, path, argv, envp) as libc::c_int
+}
+
+/// Flushes LLVM coverage counters before `_exit` ends a forked child without running exit handlers.
+#[no_mangle]
+unsafe extern "C" fn _exit(status: libc::c_int) -> ! {
+    flush_coverage_counters();
+    libc::syscall(libc::SYS_exit_group, status);
+    libc::abort()
 }
 
 /// Pre-opens `LLVM_PROFILE_FILE` before `fork()` so forked container processes merge coverage

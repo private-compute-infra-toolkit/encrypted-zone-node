@@ -30,7 +30,6 @@ use std::fs::OpenOptions;
 use std::io::{pipe, PipeWriter, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::process::exit;
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 use std::{ffi::CString, fs};
@@ -118,14 +117,8 @@ impl ContainerCustom {
                 mount.apply_restrictive_flags,
             );
             if let Err(e) = res {
-                if mount.optional {
-                    log::warn!(
-                        "Optional mount failed (skipping): Failed to mount {} to {}: {}",
-                        mount.source.display(),
-                        mount.destination.display(),
-                        e
-                    );
-                } else {
+                // Skip failed optional mounts silently: logging is unsafe after fork().
+                if !mount.optional {
                     return Err(e).context(format!(
                         "Failed to mount {} to {}",
                         mount.source.display(),
@@ -222,7 +215,7 @@ impl ContainerCustom {
                     .write_all(&pid)
                     .map_err(|e| anyhow::anyhow!("Failed to write child PID to pipe: {}", e))?;
                 drop(pid_writer);
-                exit(0);
+                exit_forked_child(0);
             }
             Ok(ForkResult::Child) => Ok(()),
             Err(e) => Err(anyhow::anyhow!("Failed to fork child: {}", e)),
@@ -520,6 +513,8 @@ impl Container for ContainerCustom {
                             drop(pid_reader);
                             drop(status_reader);
                             let mut status_writer = status_writer;
+                            // TODO(b/588823279): Move allocations (e.g. `e.to_string()`, `format!`,
+                            // `CString`) before `fork()`; they rely on glibc malloc being fork-safe.
                             // Mark all inherited descriptors >= 3 as close-on-exec so no
                             // non-CLOEXEC host file descriptor leaks into the exec'd Isolate
                             // binary, while keeping pid_writer, status_writer, and coverage
@@ -529,19 +524,16 @@ impl Container for ContainerCustom {
                                 libc::c_uint::MAX,
                                 libc::CLOSE_RANGE_CLOEXEC as libc::c_int,
                             ) {
-                                eprintln!("Error marking inherited FDs close-on-exec: {}", e);
                                 let _ = status_writer.write_all(e.to_string().as_bytes());
-                                std::process::exit(1);
+                                exit_forked_child(1);
                             }
                             if let Err(e) = self.containerize(opts, pid_writer) {
-                                eprintln!("Error containerizing: {}", e);
                                 let _ = status_writer.write_all(e.to_string().as_bytes());
-                                std::process::exit(1);
+                                exit_forked_child(1);
                             }
                             if let Err(e) = self.run(opts) {
-                                eprintln!("Error running binary in container: {}", e);
                                 let _ = status_writer.write_all(e.to_string().as_bytes());
-                                std::process::exit(1);
+                                exit_forked_child(1);
                             }
                             unreachable!();
                         }
@@ -762,6 +754,13 @@ impl Container for ContainerCustom {
             _ => Err(anyhow::anyhow!("Can only reset a started container")),
         }
     }
+}
+
+/// Ends a forked child of the multi-threaded Enforcer. `exit` runs exit handlers and thread-local
+/// destructors, which can wait forever on a lock held by a thread that `fork` did not copy.
+fn exit_forked_child(status: libc::c_int) -> ! {
+    // SAFETY: `_exit` is async-signal-safe and only terminates the calling process.
+    unsafe { libc::_exit(status) }
 }
 
 /// Marks or closes file descriptors in `[first, last]` using the `close_range(2)` syscall

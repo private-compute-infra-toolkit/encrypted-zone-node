@@ -14,6 +14,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod forked_child;
 mod llvm_profile;
 
 use container::{
@@ -177,6 +178,63 @@ async fn container_concurrent_starts_do_not_leak_pipe_fds() {
     {
         res.unwrap();
     }
+}
+
+#[tokio::test]
+async fn container_start_skips_exit_time_cleanup_on_success() {
+    forked_child::install_exit_deadlock_trigger();
+    let (uds_dir, uds_listener) = setup();
+    let server_handle = handle(uds_listener, 100);
+    let opts = default_container_opts("send-uds", Some(uds_dir.path().to_path_buf()));
+    let mut container = default_container();
+
+    let res = container.start(&opts).await;
+
+    assert_eq!(server_handle.await.unwrap(), b"EZ is cool");
+    assert!(res.is_ok(), "unexpected start error: {res:?}");
+    let run_status = time::timeout(Duration::from_secs(5), async {
+        loop {
+            match container.get_run_status() {
+                Ok(ContainerRunStatus::Running) | Err(_) => sleep(Duration::from_millis(10)).await,
+                Ok(status) => break status,
+            }
+        }
+    })
+    .await
+    .expect("Timed out waiting for container to exit");
+    assert_eq!(run_status, ContainerRunStatus::Exited(0));
+}
+
+#[tokio::test]
+async fn container_start_skips_exit_time_cleanup_on_containerize_error() {
+    forked_child::install_exit_deadlock_trigger();
+    let opts =
+        ContainerOptions { name: "bad\0name".into(), ..default_container_opts("sleep", None) };
+    let mut container = default_container();
+
+    let err = container.start(&opts).await.unwrap_err();
+
+    assert!(
+        format!("{err:#}").contains("nul byte found in provided data"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[tokio::test]
+async fn container_start_skips_exit_time_cleanup_on_exec_error() {
+    forked_child::install_exit_deadlock_trigger();
+    let opts = ContainerOptions {
+        binary_filename: "/missing_entrypoint".into(),
+        ..default_container_opts("sleep", None)
+    };
+    let mut container = default_container();
+
+    let err = container.start(&opts).await.unwrap_err();
+
+    assert!(
+        format!("{err:#}").contains("Failed to execute binary /missing_entrypoint"),
+        "unexpected error: {err:#}"
+    );
 }
 
 #[tokio::test]

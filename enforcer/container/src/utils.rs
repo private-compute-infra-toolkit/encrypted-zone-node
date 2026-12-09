@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use anyhow::Context;
-use std::ffi::CStr;
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -178,6 +177,8 @@ pub fn move_mount_to_namespace(
     //    moved across threads/processes transparently so we might join a
     //    namespace and the scheduler shortly moves us to another thread or
     //    schedules another task in the same process.
+    // The child must end with `_exit`: `exit` runs exit handlers and thread-local destructors,
+    // which can wait forever on a lock held by a thread that `fork` did not copy.
     unsafe {
         let pid = libc::fork();
         if pid == 0 {
@@ -189,29 +190,17 @@ pub fn move_mount_to_namespace(
                 libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC,
             );
             if mnt_fd == -1 {
-                log::error!(
-                    "open_tree failed: {:?}",
-                    CStr::from_ptr(libc::strerror(*libc::__errno_location()))
-                );
-                libc::exit(libc::EXIT_FAILURE);
+                libc::_exit(libc::EXIT_FAILURE);
             }
 
             // Join container's user namespace.
             if libc::setns(user_ns.as_raw_fd(), 0) == -1 {
-                log::error!(
-                    "setns failed: {:?}",
-                    CStr::from_ptr(libc::strerror(*libc::__errno_location()))
-                );
-                libc::exit(libc::EXIT_FAILURE);
+                libc::_exit(libc::EXIT_FAILURE);
             }
 
             // Join container's mount namespace.
             if libc::setns(mount_ns.as_raw_fd(), 0) == -1 {
-                log::error!(
-                    "setns failed: {:?}",
-                    CStr::from_ptr(libc::strerror(*libc::__errno_location()))
-                );
-                libc::exit(libc::EXIT_FAILURE);
+                libc::_exit(libc::EXIT_FAILURE);
             }
 
             if readonly {
@@ -230,11 +219,7 @@ pub fn move_mount_to_namespace(
                     size_of::<libc::mount_attr>(),
                 ) == -1
                 {
-                    log::error!(
-                        "syscall {:?}",
-                        CStr::from_ptr(libc::strerror(*libc::__errno_location()))
-                    );
-                    libc::exit(libc::EXIT_FAILURE);
+                    libc::_exit(libc::EXIT_FAILURE);
                 }
             }
 
@@ -248,21 +233,20 @@ pub fn move_mount_to_namespace(
                 libc::MOVE_MOUNT_F_EMPTY_PATH,
             ) == -1
             {
-                log::error!(
-                    "move_mount failed: {:?}",
-                    CStr::from_ptr(libc::strerror(*libc::__errno_location()))
-                );
-                libc::exit(libc::EXIT_FAILURE);
+                libc::_exit(libc::EXIT_FAILURE);
             }
 
-            libc::exit(libc::EXIT_SUCCESS);
+            libc::_exit(libc::EXIT_SUCCESS);
         } else {
             let mut status = 0 as libc::c_int;
             if libc::waitpid(pid, &mut status, 0) == -1 {
-                anyhow::bail!("failed to wait for the process handling mount point moving across namespaces. Check the process logs for error information");
+                anyhow::bail!("failed to wait for the process handling mount point moving across namespaces: {}", std::io::Error::last_os_error());
+            }
+            if !libc::WIFEXITED(status) {
+                anyhow::bail!("The process handling mount point moving across namespaces was killed by signal {}", libc::WTERMSIG(status));
             }
             if libc::WEXITSTATUS(status) != 0 {
-                anyhow::bail!("The process handling mount point moving across namespaces terminated abnormally. Check the process logs for error information");
+                anyhow::bail!("The process handling mount point moving across namespaces exited with status {}", libc::WEXITSTATUS(status));
             }
         }
     }

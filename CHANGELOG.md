@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file. See [commit-and-tag-version](https://github.com/absolute-version/commit-and-tag-version) for commit guidelines.
 
+## 0.39.0 (2026-12-09)
+
+
+### EZ Policy Enforcer
+
+* **enforcer:** end forked container children with _exit
+* **enforcer:** remove logging from forked container children
+
+
+### mTLS
+
+* **mtls:** enforce fallback URI SAN for fallback-anchored peers
+* **mtls:** omit unattested fallback anchors from inbound TLS acceptor
+
 ## 0.38.0 (2026-12-02)
 
 
