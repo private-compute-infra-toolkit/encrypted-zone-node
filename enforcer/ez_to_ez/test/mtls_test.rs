@@ -1098,75 +1098,92 @@ async fn test_tls_handshake_succeeds_with_allowed_peer_identity() {
 }
 
 #[tokio::test]
-async fn test_tls_handshake_fails_open_when_allowed_peer_identities_empty() {
-    let server_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let server_addr = format!("http://{}", server_listener.local_addr().unwrap());
+async fn test_inbound_tls_handshake_fails_closed_when_allowed_peer_identities_empty() {
+    let attested_ca = TestCa::new_root("attested-root");
+    let server_id = "spiffe://trust.example/operator/op-a/publisher/pub-a/workload/server";
+    let peer_id = "spiffe://trust.example/operator/op-b/publisher/pub-b/workload/peer";
 
-    let server_service = MockMtlsService::new();
-    let (server_tx, server_rx) = oneshot::channel();
-    tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(EzMtlsServiceServer::new(server_service))
-            .serve_with_incoming_shutdown(TcpListenerStream::new(server_listener), async {
-                server_rx.await.ok();
-            })
-            .await
-            .unwrap();
-    });
+    let server_empty_allowlist = build_manager_with_signed_leaf(
+        &attested_ca,
+        server_id,
+        &[],
+        vec![],
+        vec![attested_ca.cert.clone()],
+        None,
+    )
+    .await;
+    let client_allowing_server = build_manager_with_signed_leaf(
+        &attested_ca,
+        peer_id,
+        &[],
+        vec![],
+        vec![attested_ca.cert.clone()],
+        Some(vec![server_id.to_string()]),
+    )
+    .await;
 
-    let client_spiffe_id =
-        "spiffe://avs.tca.fakeca/operator/other-op/publisher/other-pub/workload/other-wl";
-    let client_leaf_der = generate_leaf_der_with_spiffe_uri(client_spiffe_id);
-    let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client_addr = format!("http://{}", client_listener.local_addr().unwrap());
-    let client_service = MockMtlsService::with_leaf_der(client_leaf_der);
-    let (client_tx, client_rx) = oneshot::channel();
-    tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(EzMtlsServiceServer::new(client_service))
-            .serve_with_incoming_shutdown(TcpListenerStream::new(client_listener), async {
-                client_rx.await.ok();
-            })
-            .await
-            .unwrap();
-    });
+    let (server_res, _) =
+        run_mtls_handshake(&server_empty_allowlist, &client_allowing_server).await;
+    assert_verify_error(server_res, boring::x509::X509VerifyError::APPLICATION_VERIFICATION);
+}
 
-    let key_path = "enforcer/ez_to_ez/test/testdata/leaf.key".to_string();
-    let csr_path = "enforcer/ez_to_ez/test/testdata/leaf.csr".to_string();
+#[tokio::test]
+async fn test_outbound_tls_handshake_fails_closed_when_allowed_peer_identities_empty() {
+    let attested_ca = TestCa::new_root("attested-root");
+    let server_id = "spiffe://trust.example/operator/op-a/publisher/pub-a/workload/server";
+    let peer_id = "spiffe://trust.example/operator/op-b/publisher/pub-b/workload/peer";
 
-    let server_config =
-        EzMtlsManagerConfig::new_with_proxy(key_path.clone(), csr_path.clone(), server_addr, None);
-    let server_manager = EzMtlsManager::build(server_config).await.unwrap();
+    let server_allowing_peer = build_manager_with_signed_leaf(
+        &attested_ca,
+        server_id,
+        &[],
+        vec![],
+        vec![attested_ca.cert.clone()],
+        Some(vec![peer_id.to_string()]),
+    )
+    .await;
+    let client_empty_allowlist = build_manager_with_signed_leaf(
+        &attested_ca,
+        peer_id,
+        &[],
+        vec![],
+        vec![attested_ca.cert.clone()],
+        None,
+    )
+    .await;
 
-    let client_config = EzMtlsManagerConfig::new_with_proxy(key_path, csr_path, client_addr, None);
-    let client_manager = EzMtlsManager::build(client_config).await.unwrap();
+    let (_, client_res) = run_mtls_handshake(&server_allowing_peer, &client_empty_allowlist).await;
+    assert_verify_error(client_res, boring::x509::X509VerifyError::APPLICATION_VERIFICATION);
+}
 
-    let acceptor = server_manager.create_tls_acceptor().await.unwrap();
-    let connector = client_manager.get_connector_factory().create_connector().await.unwrap();
+#[tokio::test]
+async fn test_tls_handshake_allows_same_identity_when_allowed_peer_identities_empty() {
+    let attested_ca = TestCa::new_root("attested-root");
+    let server_id = "spiffe://trust.example/operator/op-a/publisher/pub-a/workload/server";
 
-    let (client_stream, server_stream) = tokio::io::duplex(1024);
+    let server_empty_allowlist = build_manager_with_signed_leaf(
+        &attested_ca,
+        server_id,
+        &[],
+        vec![],
+        vec![attested_ca.cert.clone()],
+        None,
+    )
+    .await;
+    let same_identity_client = build_manager_with_signed_leaf(
+        &attested_ca,
+        server_id,
+        &[],
+        vec![],
+        vec![attested_ca.cert.clone()],
+        None,
+    )
+    .await;
 
-    let server_task = tokio::spawn(async move {
-        tokio_boring::accept(&acceptor, server_stream)
-            .await
-            .expect("Server should fail open when allowed_peer_identities is empty");
-    });
-
-    let client_task = tokio::spawn(async move {
-        tokio_boring::connect(
-            connector.configure().unwrap().verify_hostname(false),
-            "localhost",
-            client_stream,
-        )
-        .await
-        .expect("Client should fail open when allowed_peer_identities is empty");
-    });
-
-    let (server_res, client_res) = tokio::join!(server_task, client_task);
-    server_res.unwrap();
-    client_res.unwrap();
-    let _ = server_tx.send(());
-    let _ = client_tx.send(());
+    let (server_res, client_res) =
+        run_mtls_handshake(&server_empty_allowlist, &same_identity_client).await;
+    assert_eq!(server_res.unwrap().ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+    assert_eq!(client_res.unwrap().ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
 }
 
 #[tokio::test]
@@ -1522,29 +1539,29 @@ async fn test_fallback_root_san_guard_rejects_spoofed_and_extra_san_peers() {
         Some(vec![peer_id.to_string()]),
     )
     .await;
-    let client_open_allowlist = build_manager_with_signed_leaf(
+    let client_allowing_fallback_and_peer = build_manager_with_signed_leaf(
         &attested_ca,
         client_id,
         &[],
         vec![bridge],
         vec![attested_ca.cert.clone(), fallback_ca.cert.clone()],
-        None,
+        Some(vec![UNATTESTED_FALLBACK_SPIFFE_ID.to_string(), peer_id.to_string()]),
     )
     .await;
 
     let cases = [
         (&client_with_allowlist, &fallback_ca, Some(peer_id), &[][..], vec![]),
-        (&client_open_allowlist, &fallback_ca, Some(client_id), &[][..], vec![]),
-        (&client_open_allowlist, &fallback_ca, None, &[][..], vec![]),
+        (&client_allowing_fallback_and_peer, &fallback_ca, Some(client_id), &[][..], vec![]),
+        (&client_allowing_fallback_and_peer, &fallback_ca, None, &[][..], vec![]),
         (
-            &client_open_allowlist,
+            &client_allowing_fallback_and_peer,
             &fallback_ca,
             Some(UNATTESTED_FALLBACK_SPIFFE_ID),
             &["extra.example"][..],
             vec![],
         ),
         (
-            &client_open_allowlist,
+            &client_allowing_fallback_and_peer,
             &forged_sub_ca,
             Some(peer_id),
             &[][..],
@@ -1580,13 +1597,13 @@ async fn test_inbound_acceptor_omits_fallback_trust_anchors() {
     let server_id = "spiffe://trust.example/operator/op-a/publisher/pub-a/workload/server";
     let peer_id = "spiffe://trust.example/operator/op-b/publisher/pub-b/workload/peer";
 
-    let attested_open = build_manager_with_signed_leaf(
+    let attested_allowing_peers = build_manager_with_signed_leaf(
         &attested_ca,
         server_id,
         &[],
         vec![bridge.clone()],
         vec![attested_ca.cert.clone(), fallback_ca.cert.clone()],
-        None,
+        Some(vec![peer_id.to_string(), UNATTESTED_FALLBACK_SPIFFE_ID.to_string()]),
     )
     .await;
     let attested_allowing_sentinel = build_manager_with_signed_leaf(
@@ -1604,7 +1621,7 @@ async fn test_inbound_acceptor_omits_fallback_trust_anchors() {
         &[],
         vec![],
         vec![fallback_ca.cert.clone()],
-        None,
+        Some(vec![peer_id.to_string()]),
     )
     .await;
     let standalone_fallback_extra_san_server = build_manager_with_signed_leaf(
@@ -1623,7 +1640,7 @@ async fn test_inbound_acceptor_omits_fallback_trust_anchors() {
         &[],
         vec![],
         vec![fallback_ca.cert.clone()],
-        None,
+        Some(vec![server_id.to_string()]),
     )
     .await;
     let spoofed_peer_client = build_manager_with_signed_leaf(
@@ -1632,7 +1649,7 @@ async fn test_inbound_acceptor_omits_fallback_trust_anchors() {
         &[],
         vec![],
         vec![fallback_ca.cert.clone()],
-        None,
+        Some(vec![server_id.to_string()]),
     )
     .await;
     let forged_intermediate_client = build_manager_with_signed_leaf(
@@ -1641,7 +1658,7 @@ async fn test_inbound_acceptor_omits_fallback_trust_anchors() {
         &[],
         vec![forged_sub_ca.cert.clone()],
         vec![fallback_ca.cert.clone()],
-        None,
+        Some(vec![server_id.to_string()]),
     )
     .await;
     let attested_bridged_client = build_manager_with_signed_leaf(
@@ -1650,15 +1667,15 @@ async fn test_inbound_acceptor_omits_fallback_trust_anchors() {
         &[],
         vec![bridge],
         vec![attested_ca.cert.clone(), fallback_ca.cert.clone()],
-        None,
+        Some(vec![UNATTESTED_FALLBACK_SPIFFE_ID.to_string()]),
     )
     .await;
 
     let unknown_issuer = boring::x509::X509VerifyError::UNABLE_TO_GET_ISSUER_CERT_LOCALLY;
     for (server, client) in [
-        (&attested_open, &sentinel_client),
-        (&attested_open, &spoofed_peer_client),
-        (&attested_open, &forged_intermediate_client),
+        (&attested_allowing_peers, &sentinel_client),
+        (&attested_allowing_peers, &spoofed_peer_client),
+        (&attested_allowing_peers, &forged_intermediate_client),
         (&attested_allowing_sentinel, &sentinel_client),
         (&standalone_fallback_server, &sentinel_client),
         (&standalone_fallback_server, &attested_bridged_client),
@@ -1715,14 +1732,14 @@ async fn test_fallback_root_san_guard_allows_attested_bridged_and_fallback_peers
     assert_eq!(server_res.unwrap().ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
     assert_eq!(client_res.unwrap().ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
 
-    // Outbound attested client with empty allowlist still connects to an external fallback server.
-    let attested_open = build_manager_with_signed_leaf(
+    // Outbound attested client allowing the fallback SPIFFE ID connects to an external fallback server.
+    let attested_allowing_fallback = build_manager_with_signed_leaf(
         &attested_ca,
         server_id,
         &[],
         vec![bridge.clone()],
         vec![attested_ca.cert.clone(), fallback_ca.cert.clone()],
-        None,
+        Some(vec![UNATTESTED_FALLBACK_SPIFFE_ID.to_string()]),
     )
     .await;
     let external_fallback_server = build_raw_server_acceptor(
@@ -1733,9 +1750,25 @@ async fn test_fallback_root_san_guard_allows_attested_bridged_and_fallback_peers
         &fallback_ca.cert,
     );
     let (server_res, client_res) =
-        run_mtls_handshake_with_acceptor(&external_fallback_server, &attested_open).await;
+        run_mtls_handshake_with_acceptor(&external_fallback_server, &attested_allowing_fallback)
+            .await;
     assert_eq!(server_res.unwrap().ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
     assert_eq!(client_res.unwrap().ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
+
+    // Outbound attested client with an empty allowlist must reject an external fallback server.
+    let attested_empty_allowlist = build_manager_with_signed_leaf(
+        &attested_ca,
+        server_id,
+        &[],
+        vec![bridge.clone()],
+        vec![attested_ca.cert.clone(), fallback_ca.cert.clone()],
+        None,
+    )
+    .await;
+    let (_, client_res) =
+        run_mtls_handshake_with_acceptor(&external_fallback_server, &attested_empty_allowlist)
+            .await;
+    assert_verify_error(client_res, boring::x509::X509VerifyError::APPLICATION_VERIFICATION);
 
     // Outbound standalone fallback client skips the guard to verify an attested bridged server.
     let standalone_fallback_client = build_manager_with_signed_leaf(
@@ -1820,7 +1853,7 @@ async fn test_fallback_anchor_classification_preserves_rotated_roots() {
         &[],
         vec![],
         vec![curr_ca.cert.clone(), fallback_ca.cert.clone()],
-        None,
+        Some(vec![server_id.to_string()]),
     )
     .await;
     let spoofed_server =

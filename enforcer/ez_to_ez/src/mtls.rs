@@ -516,8 +516,7 @@ impl EzMtlsManager {
 
     /// Helper function to verify that a certificate contains exactly one SPIFFE URI
     /// and that it matches the manager's self identity or one of the allowed peer identities.
-    /// If `allowed_peer_identities` is empty, fails open with a warning when the peer identity
-    /// does not match `self_identity`.
+    /// When `allowed_peer_identities` is empty, only peers matching `self_identity` are accepted.
     fn verify_certificate_spiffe_identity(
         cert: &boring::x509::X509Ref,
         self_identity: &SpiffeUri,
@@ -526,12 +525,6 @@ impl EzMtlsManager {
         match Self::extract_spiffe_uri_from_cert(cert) {
             Ok(parsed) => {
                 if &parsed == self_identity || allowed_peer_identities.contains(&parsed) {
-                    Ok(())
-                } else if allowed_peer_identities.is_empty() {
-                    // TODO(b/545145139): Fail closed once allowlist is configured on all nodes.
-                    log::warn!(
-                        "SPIFFE URI does not match self identity and allowed peer identities is empty; allowing connection"
-                    );
                     Ok(())
                 } else {
                     log::warn!(
