@@ -528,7 +528,8 @@ impl EzMtlsManager {
                     Ok(())
                 } else {
                     log::warn!(
-                        "SPIFFE URI does not match self identity or allowed peer identities"
+                        "SPIFFE URI does not match self identity or allowed peer identities (allowlist_empty={})",
+                        allowed_peer_identities.is_empty(),
                     );
                     Err(boring::x509::X509VerifyError::APPLICATION_VERIFICATION)
                 }
